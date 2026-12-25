@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/connect/hive_connect.dart';
 import 'package:hive_ce/src/isolate/handler/isolate_entry_point.dart';
+import 'package:hive_ce/src/isolate/handler/isolated_hive_handler.dart';
 import 'package:hive_ce/src/isolate/isolated_box_impl/isolated_box_impl_vm.dart';
 import 'package:hive_ce/src/isolate/isolated_hive_impl/hive_isolate.dart';
 import 'package:hive_ce/src/isolate/isolated_hive_impl/hive_isolate_name.dart';
@@ -17,15 +18,52 @@ import 'package:isolate_channel/isolate_channel.dart';
 /// Handles Hive operations in an isolate
 class IsolatedHiveImpl extends TypeRegistryImpl
     implements IsolatedHiveInterface, HiveIsolate {
-  late final IsolateNameServer? _isolateNameServer;
+  /// How often to wait a second for a registered Hive isolate to respond
+  ///
+  /// A port does not tell whether its isolate is gone or busy, and starting a
+  /// second Hive isolate while the first is alive can lose data. Only debug mode
+  /// does so, because a hot restart can leave a stale port behind.
+  ///
+  /// This is not one long timeout because that could expire while the app is
+  /// suspended, before the Hive isolate had a chance to respond.
+  static final _connectAttempts = kDebugMode ? 2 : 60;
 
+  /// Identifies this object to the Hive isolate
+  final _client = Capability();
+
+  IsolateNameServer? _isolateNameServer;
+  String? _homePath;
+
+  /// Whether [init] has succeeded once
+  var _initialized = false;
+
+  /// Whether calls can be sent to the Hive isolate
+  var _ready = false;
+
+  /// Completes when connected to the Hive isolate
+  Future<void>? _connected;
   IsolateConnection? _connection;
 
-  late final IsolateMethodChannel _hiveChannel;
-  late final IsolateMethodChannel _boxChannel;
+  /// The port this object registered with the [_isolateNameServer]
+  SendPort? _registeredPort;
+
+  /// A registered port that did not respond in debug mode
+  SendPort? _stalePort;
+
+  /// Whether another isolate registered a Hive isolate while this one spawned
+  var _lostRace = false;
+
+  late IsolateMethodChannel _hiveChannel;
+  late IsolateMethodChannel _boxChannel;
 
   final _boxes = <String, IsolatedBoxBaseImpl>{};
   final _openingBoxes = <String, Future>{};
+
+  /// All boxes the Hive isolate has open for this client
+  final _handles = <Capability, IsolatedBoxBaseImpl>{};
+
+  /// Operations that still need the Hive isolate
+  final _calls = <Future>{};
 
   @override
   IsolateConnection get connection => _connection!;
@@ -40,12 +78,32 @@ class IsolatedHiveImpl extends TypeRegistryImpl
 
   @override
   void onConnect(SendPort send) {
-    _isolateNameServer?.removePortNameMapping(hiveIsolateName);
-    _isolateNameServer?.registerPortWithName(send, hiveIsolateName);
+    final ins = _isolateNameServer;
+    if (ins == null) return;
+
+    final current = ins.lookupPortByName(hiveIsolateName);
+    if (current == null || current == _stalePort) {
+      ins.registerPortWithName(send, hiveIsolateName);
+    }
+
+    final registered = ins.lookupPortByName(hiveIsolateName);
+    if (registered == send) {
+      _registeredPort = send;
+    } else {
+      _lostRace = registered != null && registered != _stalePort;
+    }
   }
 
   @override
-  void onExit() => _isolateNameServer?.removePortNameMapping(hiveIsolateName);
+  void onExit() => _removePort(_registeredPort);
+
+  /// Remove the mapping of [port] unless another one has replaced it
+  void _removePort(SendPort? port) {
+    if (port == null) return;
+    if (_isolateNameServer?.lookupPortByName(hiveIsolateName) == port) {
+      _isolateNameServer?.removePortNameMapping(hiveIsolateName);
+    }
+  }
 
   @override
   set spawnHiveIsolate(Future<IsolateConnection> Function() spawnHiveIsolate) =>
@@ -55,47 +113,124 @@ class IsolatedHiveImpl extends TypeRegistryImpl
   Future<void> init(
     String? path, {
     IsolateNameServer? isolateNameServer,
-  }) async {
-    if (_connection == null) {
-      _isolateNameServer = isolateNameServer;
+  }) =>
+      _track(() => _init(path, isolateNameServer));
 
-      if (Logger.noIsolateNameServerWarning && _isolateNameServer == null) {
-        Logger.w(HiveWarning.noIsolateNameServer);
-      }
+  Future<void> _init(String? path, IsolateNameServer? isolateNameServer) async {
+    _homePath = path;
 
-      final send =
-          _isolateNameServer?.lookupPortByName(hiveIsolateName) as SendPort?;
-
-      IsolateConnection connection;
-      if (send != null) {
-        try {
-          var connectFuture = connectToIsolate(send);
-
-          // Sometimes the INS does not get cleared on a hot restart
-          // This results in the send port being stale
-          // This would be unsafe in release mode
-          if (kDebugMode) {
-            connectFuture =
-                connectFuture.timeout(const Duration(milliseconds: 250));
-          }
-          connection = await connectFuture;
-        } on TimeoutException {
-          connection = await _spawnHiveIsolate();
-        }
-      } else {
-        connection = await _spawnHiveIsolate();
-      }
-      _connection = connection;
-
-      _hiveChannel = IsolateMethodChannel('hive', connection);
-      _boxChannel = IsolateMethodChannel('box', connection);
+    if (_connected != null) {
+      await _connected;
+      return _sendInit();
     }
 
-    return _hiveChannel.invokeMethod(
-      'init',
-      {'path': path, 'logger_level': Logger.level.name},
-    );
+    _isolateNameServer = isolateNameServer;
+    if (Logger.noIsolateNameServerWarning && _isolateNameServer == null) {
+      Logger.w(HiveWarning.noIsolateNameServer);
+    }
+    await _connect();
+    _initialized = true;
   }
+
+  Future<void> _sendInit() => _hiveChannel.invokeMethod(
+        'init',
+        {'path': _homePath, 'logger_level': Logger.level.name},
+      );
+
+  /// Connect to the Hive isolate if there is no connection
+  Future<void> _connect() => _connected ??= () async {
+        try {
+          final connection = _connection ??= await _findOrSpawnHiveIsolate();
+
+          _hiveChannel = IsolateMethodChannel('hive', connection)
+            ..setMethodCallHandler(_handleMethodCall);
+          _boxChannel = IsolateMethodChannel('box', connection);
+
+          // The Hive isolate closes the boxes of isolates that have exited
+          final exitPort =
+              await _hiveChannel.invokeMethod<SendPort?>('connect', _client);
+          if (exitPort != null) Isolate.current.addOnExitListener(exitPort);
+
+          await _sendInit();
+          _ready = true;
+        } catch (_) {
+          _connected = null;
+          rethrow;
+        }
+      }();
+
+  Future<IsolateConnection> _findOrSpawnHiveIsolate() async {
+    while (true) {
+      final send =
+          _isolateNameServer?.lookupPortByName(hiveIsolateName) as SendPort?;
+      if (send != null && send != _stalePort) {
+        final connection = await _connectTo(send);
+        if (connection != null) return connection;
+        if (!kDebugMode) {
+          throw HiveError(
+            'The Hive isolate does not respond. It is either busy or gone.'
+            ' If trying again does not help, restart the app.',
+          );
+        }
+
+        _stalePort = send;
+        _removePort(send);
+        // Another isolate may have registered a new Hive isolate by now
+        continue;
+      }
+
+      _lostRace = false;
+      final connection = await _spawnHiveIsolate();
+      if (!_lostRace) return connection;
+      connection.close();
+    }
+  }
+
+  /// Returns null if there is no response
+  Future<IsolateConnection?> _connectTo(SendPort send) async {
+    final connecting = connectToIsolate(send);
+    for (var i = 0; i < _connectAttempts; i++) {
+      try {
+        return await connecting.timeout(const Duration(seconds: 1));
+      } on TimeoutException {
+        // Keep waiting
+      }
+    }
+    connecting.then((connection) => connection.close()).ignore();
+    return null;
+  }
+
+  /// Handle calls from the Hive isolate
+  void _handleMethodCall(IsolateMethodCall call) {
+    if (call.method != 'boxDeleted') return;
+    for (final handle in call.arguments) {
+      _handles.remove(handle)?.markClosed();
+    }
+  }
+
+  Future<T> _track<T>(Future<T> Function() operation) async {
+    final call = operation();
+    _calls.add(call);
+    try {
+      return await call;
+    } finally {
+      _calls.remove(call);
+    }
+  }
+
+  /// Not part of public API
+  Future<T> invoke<T>(
+    IsolateMethodChannel channel,
+    String method,
+    Map<String, dynamic> arguments,
+  ) =>
+      _track(() => channel.invokeMethod<T>(method, arguments));
+
+  Future<T> _invokeHive<T>(String method, Map<String, dynamic> arguments) =>
+      _track(() async {
+        if (!_ready) await _reconnect();
+        return await _hiveChannel.invokeMethod<T>(method, arguments);
+      });
 
   Future<IsolatedBoxBase<E>> _openBox<E>(
     String name,
@@ -108,10 +243,8 @@ class IsolatedHiveImpl extends TypeRegistryImpl
     Uint8List? bytes,
     String? collection,
   ) async {
-    final connection = _connection;
-    if (connection == null) {
-      throw HiveError('IsolatedHive is not initialized');
-    }
+    if (!_ready) await _reconnect();
+    final connection = this.connection;
 
     typedMapOrIterableCheck<E>();
 
@@ -143,12 +276,12 @@ class IsolatedHiveImpl extends TypeRegistryImpl
           'keyComparator': comparator,
           'compactionStrategy': compaction,
           'crashRecovery': recovery,
-          'path': path,
+          // The home path of the Hive isolate is the one of the last init call
+          // of any isolate
+          'path': bytes == null ? path ?? _homePath : path,
           'bytes': bytes,
           'collection': collection,
         };
-
-        await _hiveChannel.invokeMethod('openBox', params);
 
         final newBox = lazy
             ? IsolatedLazyBoxImpl<E>(
@@ -166,6 +299,24 @@ class IsolatedHiveImpl extends TypeRegistryImpl
                 _boxChannel,
               );
 
+        final unkeyed = await _invokeHive<bool?>(
+          'openBox',
+          {...params, 'client': _client, 'handle': newBox.handle},
+        );
+        _handles[newBox.handle] = newBox;
+
+        if (cipher != null && unkeyed == true) {
+          try {
+            if (await newBox.hasOnlyForeignValues()) {
+              throw HiveError('The box "$name" was not written with the given '
+                  'encryption key.');
+            }
+          } catch (_) {
+            await newBox.close();
+            rethrow;
+          }
+        }
+
         _boxes[name] = newBox;
 
         completer.complete();
@@ -173,9 +324,13 @@ class IsolatedHiveImpl extends TypeRegistryImpl
         HiveConnect.registerBox(newBox);
 
         return newBox;
-      } catch (error, stackTrace) {
+      } catch (e, stackTrace) {
+        final error =
+            e is IsolateException && e.code == IsolatedHiveHandler.hiveErrorCode
+                ? HiveError(e.message!)
+                : e;
         completer.completeError(error, stackTrace);
-        rethrow;
+        Error.throwWithStackTrace(error, stackTrace);
       } finally {
         _openingBoxes.remove(name)?.ignore();
       }
@@ -193,16 +348,18 @@ class IsolatedHiveImpl extends TypeRegistryImpl
     Uint8List? bytes,
     String? collection,
   }) async =>
-      await _openBox<E>(
-        name,
-        false,
-        encryptionCipher,
-        keyComparator,
-        compactionStrategy,
-        crashRecovery,
-        path,
-        bytes,
-        collection,
+      await _track(
+        () => _openBox<E>(
+          name,
+          false,
+          encryptionCipher,
+          keyComparator,
+          compactionStrategy,
+          crashRecovery,
+          path,
+          bytes,
+          collection,
+        ),
       ) as IsolatedBox<E>;
 
   @override
@@ -215,16 +372,18 @@ class IsolatedHiveImpl extends TypeRegistryImpl
     String? path,
     String? collection,
   }) async =>
-      await _openBox<E>(
-        name,
-        true,
-        encryptionCipher,
-        keyComparator,
-        compactionStrategy,
-        crashRecovery,
-        path,
-        null,
-        collection,
+      await _track(
+        () => _openBox<E>(
+          name,
+          true,
+          encryptionCipher,
+          keyComparator,
+          compactionStrategy,
+          crashRecovery,
+          path,
+          null,
+          collection,
+        ),
       ) as IsolatedLazyBox<E>;
 
   IsolatedBoxBase<E> _getBoxInternal<E>(String name, bool lazy) {
@@ -259,32 +418,60 @@ class IsolatedHiveImpl extends TypeRegistryImpl
   bool isBoxOpen(String name) => _boxes.containsKey(name.toLowerCase());
 
   @override
-  Future<void> close() {
-    final closeFutures = _boxes.values.map((box) {
-      return box.close();
-    });
+  Future<void> close() async {
+    try {
+      await Future.wait(_handles.values.toList().map((box) => box.close()));
+    } finally {
+      // Other isolates can only use the Hive isolate through the name server
+      if (_isolateNameServer == null) await _shutdown();
+    }
+  }
 
-    return Future.wait(closeFutures);
+  /// End the Hive isolate if it is not in use
+  Future<void> _shutdown() async {
+    await Future.wait([
+      for (final call in _calls) call.then((_) {}, onError: (_) {}),
+    ]);
+    final connection = _connection;
+    if (connection == null || _handles.isNotEmpty || _calls.isNotEmpty) return;
+    _ready = false;
+    _connection = null;
+    _connected = null;
+    connection.close();
+  }
+
+  /// Wait for [init], or connect again if [close] has ended the Hive isolate
+  Future<void> _reconnect() async {
+    if (!_initialized && _connected == null) {
+      throw HiveError('IsolatedHive is not initialized');
+    }
+    await _connect();
   }
 
   /// Not part of public API
-  Future<void> unregisterBox(String name) async {
-    name = name.toLowerCase();
-    _openingBoxes.remove(name)?.ignore();
-    _boxes.remove(name);
-    await _hiveChannel.invokeMethod('unregisterBox', {'name': name});
+  Future<void> closeBox(IsolatedBoxBaseImpl box, String method) async {
+    try {
+      await _invokeHive(method, {'name': box.name, 'handle': box.handle});
+    } finally {
+      _handles.remove(box.handle);
+    }
+  }
+
+  /// Not part of public API
+  void unregisterBox(IsolatedBoxBaseImpl box) {
+    if (_boxes[box.name] == box) _boxes.remove(box.name);
   }
 
   @override
   Future<void> deleteBoxFromDisk(String name, {String? path}) async {
     final lowerCaseName = name.toLowerCase();
     final box = _boxes[lowerCaseName];
-    if (box != null) {
+    if (box != null && path == null) {
       await box.deleteFromDisk();
     } else {
-      await _hiveChannel.invokeMethod(
+      await _invokeHive(
         'deleteBoxFromDisk',
-        {'name': name.toLowerCase(), 'path': path},
+        {'name': lowerCaseName, 'path': path ?? _homePath},
       );
     }
   }
@@ -299,6 +486,8 @@ class IsolatedHiveImpl extends TypeRegistryImpl
   }
 
   @override
-  Future<bool> boxExists(String name, {String? path}) => _hiveChannel
-      .invokeMethod('boxExists', {'name': name.toLowerCase(), 'path': path});
+  Future<bool> boxExists(String name, {String? path}) => _invokeHive(
+        'boxExists',
+        {'name': name.toLowerCase(), 'path': path ?? _homePath},
+      );
 }

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/adapters/big_int_adapter.dart';
@@ -31,6 +32,25 @@ class ResolvedAdapter<T> {
 
   /// Checks if the given type is of type [T]
   bool isForType<U>() => T == U;
+
+  /// Checks if every [T] is also of [other]'s type
+  bool isSubtypeOf(ResolvedAdapter other) => other._isListOfType(<T>[]);
+
+  bool _isListOfType(List list) => list is List<T>;
+
+  /// If [T] is a class that is a [List], [Set] or [Map], but not one of the
+  /// types that Hive stores by itself
+  bool get isForCollection =>
+      (<T>[] is List<Iterable?> || <T>[] is List<Map?>) &&
+      <Never>[] is! T &&
+      <Never>{} is! T &&
+      <Never, Never>{} is! T &&
+      Uint8List(0) is! T;
+
+  /// If this is an ignored type ID without a type, which must not be used to
+  /// write anything
+  bool get isUntypedIgnore =>
+      adapter is IgnoredTypeAdapter && matchesType(const Object());
 }
 
 class _NullTypeRegistry implements TypeRegistryImpl {
@@ -44,6 +64,15 @@ class _NullTypeRegistry implements TypeRegistryImpl {
 
   @override
   Never findAdapterForValue(value) => throw UnimplementedError();
+
+  @override
+  Null findAdapterForCollection(value) => null;
+
+  @override
+  Never get _collectionAdapters => throw UnimplementedError();
+
+  @override
+  Never _findMostSpecificAdapter(value, adapters) => throw UnimplementedError();
 
   @override
   ResolvedAdapter? findAdapterForType<T>() => throw UnimplementedError();
@@ -104,6 +133,8 @@ class TypeRegistryImpl implements TypeRegistry {
 
   final _typeAdapters = <int, ResolvedAdapter>{};
 
+  final _collectionAdapters = <ResolvedAdapter>[];
+
   /// Constructor
   TypeRegistryImpl() {
     _registerDefaultAdapters(this);
@@ -120,13 +151,32 @@ class TypeRegistryImpl implements TypeRegistry {
   }
 
   /// Not part of public API
-  ResolvedAdapter? findAdapterForValue(dynamic value) {
+  ResolvedAdapter? findAdapterForValue(dynamic value) =>
+      _findMostSpecificAdapter(value, _typeAdapters.values);
+
+  /// Finds the adapter for a [List], [Set] or [Map]
+  ///
+  /// Returns null if Hive should store it as a plain collection.
+  ///
+  /// Not part of public API
+  ResolvedAdapter? findAdapterForCollection(dynamic value) =>
+      _collectionAdapters.isEmpty
+          ? null
+          : _findMostSpecificAdapter(value, _collectionAdapters);
+
+  ResolvedAdapter? _findMostSpecificAdapter(
+    dynamic value,
+    Iterable<ResolvedAdapter> adapters,
+  ) {
     ResolvedAdapter? match;
-    for (final adapter in _typeAdapters.values) {
+    for (final adapter in adapters) {
       if (adapter.matchesRuntimeType(value)) {
         return adapter;
       }
-      if (adapter.matchesType(value) && match == null) {
+      if (adapter.matchesType(value) &&
+          !adapter.isUntypedIgnore &&
+          (match == null ||
+              (adapter.isSubtypeOf(match) && !match.isSubtypeOf(adapter)))) {
         match = adapter;
       }
     }
@@ -154,7 +204,7 @@ class TypeRegistryImpl implements TypeRegistry {
     bool internal = false,
     bool override = false,
   }) {
-    if (T == dynamic || T == Object) {
+    if ((T == dynamic || T == Object) && adapter is! IgnoredTypeAdapter) {
       Logger.w(
         'Registering type adapters for dynamic type must be avoided, '
         'otherwise all the write requests to Hive will be handled by given '
@@ -216,7 +266,25 @@ class TypeRegistryImpl implements TypeRegistry {
       }
     }
 
-    _typeAdapters[typeId] = ResolvedAdapter<T>(adapter, typeId);
+    final resolved = ResolvedAdapter<T>(adapter, typeId);
+    if (override && (findAdapterForType<T>()?.typeId ?? typeId) != typeId) {
+      // Another adapter for this type is kept, because it may be needed to read
+      // existing data. The first one is used for writing.
+      final others = Map.of(_typeAdapters)..remove(typeId);
+      _typeAdapters
+        ..clear()
+        ..[typeId] = resolved
+        ..addAll(others);
+    } else {
+      _typeAdapters[typeId] = resolved;
+    }
+    _collectionAdapters
+      ..clear()
+      ..addAll(
+        _typeAdapters.values.where(
+          (e) => e.adapter is! IgnoredTypeAdapter && e.isForCollection,
+        ),
+      );
   }
 
   @override
@@ -228,6 +296,7 @@ class TypeRegistryImpl implements TypeRegistry {
   /// TODO: Document this!
   void resetAdapters() {
     _typeAdapters.clear();
+    _collectionAdapters.clear();
   }
 
   @override

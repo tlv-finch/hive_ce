@@ -17,6 +17,13 @@ class BackendManager implements BackendManagerInterface {
   ]) =>
       BackendManager();
 
+  /// Whether boxes with the same name are the same at both paths
+  static bool isSamePath(String? a, String? b) {
+    if (a == null || b == null) return a == b;
+    String normalize(String path) => path.replaceAll(RegExp(r'[/\\]+$'), '');
+    return normalize(a) == normalize(b) || FileSystemEntity.identicalSync(a, b);
+  }
+
   @override
   Future<StorageBackend> open(
     String name,
@@ -37,19 +44,30 @@ class BackendManager implements BackendManagerInterface {
       path = path + collection;
     }
 
-    final dir = Directory(path);
+    if (name.contains('\u0000')) {
+      throw HiveError('Box names must not contain a NUL character.');
+    }
+
+    final filePath = '$path$_delimiter$name';
+    // The name can contain a delimiter
+    final dir = Directory(
+      filePath.substring(0, filePath.lastIndexOf(_delimiter)),
+    );
 
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
 
-    final file = await findHiveFileAndCleanUp(name, path);
-    final lockFile = File('$path$_delimiter$name.lock');
-
-    final backend =
-        StorageBackendVm(file, lockFile, crashRecovery, cipher, keyCrc);
-    await backend.open();
-    return backend;
+    final directory = path;
+    return StorageBackendVm(
+      File('$filePath.hive'),
+      File('$filePath.lock'),
+      crashRecovery,
+      cipher,
+      keyCrc,
+      // Only touch the files once the box is locked
+      prepare: () => findHiveFileAndCleanUp(name, directory),
+    );
   }
 
   /// Not part of public API
@@ -82,15 +100,10 @@ class BackendManager implements BackendManagerInterface {
       path = path + collection;
     }
 
-    await _deleteFileIfExists(File('$path$_delimiter$name.hive'));
-    await _deleteFileIfExists(File('$path$_delimiter$name.hivec'));
-    await _deleteFileIfExists(File('$path$_delimiter$name.lock'));
-  }
-
-  Future<void> _deleteFileIfExists(File file) async {
-    if (await file.exists()) {
-      await file.delete();
-    }
+    await deleteBoxFiles(
+      File('$path$_delimiter$name.hive'),
+      File('$path$_delimiter$name.lock'),
+    );
   }
 
   @override
@@ -104,7 +117,6 @@ class BackendManager implements BackendManagerInterface {
     }
 
     return await File('$path$_delimiter$name.hive').exists() ||
-        await File('$path$_delimiter$name.hivec').exists() ||
-        await File('$path$_delimiter$name.lock').exists();
+        await File('$path$_delimiter$name.hivec').exists();
   }
 }

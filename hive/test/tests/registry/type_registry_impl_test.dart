@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/adapters/ignored_type_adapter.dart';
 import 'package:hive_ce/src/registry/type_registry_impl.dart';
@@ -79,6 +81,37 @@ class TestDurationAdapter extends TypeAdapter<Duration> {
 
   @override
   void write(BinaryWriter writer, obj) => throw UnimplementedError();
+}
+
+class Grandchild extends Child {}
+
+class CustomList extends ListBase<String> {
+  final _list = <String>[];
+
+  @override
+  int get length => _list.length;
+
+  @override
+  set length(int value) => _list.length = value;
+
+  @override
+  String operator [](int index) => _list[index];
+
+  @override
+  void operator []=(int index, String value) => _list[index] = value;
+}
+
+class NoOpAdapter<T> extends TypeAdapter<T> {
+  const NoOpAdapter(this.typeId);
+
+  @override
+  final int typeId;
+
+  @override
+  T read(BinaryReader reader) => throw UnimplementedError();
+
+  @override
+  void write(BinaryWriter writer, T obj) => throw UnimplementedError();
 }
 
 void main() {
@@ -189,6 +222,29 @@ void main() {
             final foundAdapter2 = registry.findAdapterForType<Duration>();
             expect(foundAdapter2!.adapter.typeId, 60);
           });
+
+          test('internal with the same typeId', () {
+            final registry = TypeRegistryImpl();
+            final adapter = TestDurationAdapter(20);
+            registry.registerAdapter(adapter, override: true);
+
+            expect(
+              registry.findAdapterForValue(Duration.zero)?.adapter,
+              adapter,
+            );
+            // Existing data can still be read
+            expect(registry.findAdapterForTypeId(20), isNotNull);
+          });
+
+          test('with several existing adapters', () {
+            final registry = TypeRegistryImpl();
+            registry.registerAdapter(TestAdapter(1));
+            registry.registerAdapter(TestAdapter(2));
+            registry.registerAdapter(TestAdapter(3), override: true);
+
+            expect(registry.findAdapterForValue(123)?.typeId, 35);
+            expect(registry.isAdapterRegistered(2), true);
+          });
         });
       });
 
@@ -278,6 +334,35 @@ void main() {
         expect(resolvedAdapter?.typeId, 32);
         expect(resolvedAdapter?.adapter, parentAdapter);
       });
+
+      test('returns most specific super type adapter for subtype', () {
+        final registry = TypeRegistryImpl();
+        registry.registerAdapter<Object>(NoOpAdapter<Object>(2));
+        registry.registerAdapter(ParentAdapter(0));
+        registry.registerAdapter(ChildAdapter(1));
+
+        expect(registry.findAdapterForValue(Grandchild())?.typeId, 33);
+      });
+    });
+
+    group('.findAdapterForCollection()', () {
+      test('finds adapter for a custom collection only', () {
+        final registry = TypeRegistryImpl();
+        registry.registerAdapter<Object>(NoOpAdapter<Object>(0));
+        registry.registerAdapter(NoOpAdapter<List<String>>(1));
+        registry.registerAdapter(NoOpAdapter<Map<String, dynamic>>(2));
+        expect(registry.findAdapterForCollection(CustomList()), null);
+
+        registry.registerAdapter(NoOpAdapter<CustomList>(3));
+        expect(registry.findAdapterForCollection(CustomList())?.typeId, 35);
+        expect(registry.findAdapterForCollection(<String>[]), null);
+        expect(registry.findAdapterForCollection(<String, dynamic>{}), null);
+      });
+
+      test('does not find ignored types', () {
+        final registry = TypeRegistryImpl()..ignoreTypeId<CustomList>(0);
+        expect(registry.findAdapterForCollection(CustomList()), null);
+      });
     });
 
     test('.resetAdapters()', () {
@@ -325,6 +410,14 @@ void main() {
         registry.ignoreTypeId(0);
         final resolved = registry.findAdapterForTypeId(32)!;
         expect(resolved.adapter is IgnoredTypeAdapter, true);
+      });
+
+      test('without a type is not used for writing', () {
+        final registry = TypeRegistryImpl()
+          ..ignoreTypeId(0)
+          ..registerAdapter(ParentAdapter(1));
+        expect(registry.findAdapterForValue(Child())?.typeId, 33);
+        expect(registry.findAdapterForValue('value'), null);
       });
 
       test('duplicte typeId', () {

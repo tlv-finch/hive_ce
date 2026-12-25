@@ -17,4 +17,7 @@ abstract class BackendManager {
         return native.BackendManager();
     }
   }
+
+  /// Whether boxes with the same name are the same at both paths
+  static bool isSamePath(String? a, String? b) => true;
 }

@@ -138,7 +138,22 @@ class BinaryReaderImpl extends BinaryReader {
   ]) {
     byteCount ??= readUint32();
     final view = viewBytes(byteCount);
+    if (identical(decoder, BinaryReader.utf8Decoder)) return _decodeUtf8(view);
     return decoder.convert(view);
+  }
+
+  /// [Utf8Decoder] drops a leading U+FEFF, but it is part of the string
+  static String _decodeUtf8(Uint8List bytes) {
+    var start = 0;
+    while (bytes.length >= start + 3 &&
+        bytes[start] == 0xEF &&
+        bytes[start + 1] == 0xBB &&
+        bytes[start + 2] == 0xBF) {
+      start += 3;
+    }
+    if (start == 0) return BinaryReader.utf8Decoder.convert(bytes);
+    return '\uFEFF' * (start ~/ 3) +
+        BinaryReader.utf8Decoder.convert(bytes, start);
   }
 
   @override
@@ -193,6 +208,7 @@ class BinaryReaderImpl extends BinaryReader {
     Converter<List<int>, String> decoder = BinaryReader.utf8Decoder,
   ]) {
     length ??= readUint32();
+    _requireBytes(length * 4); // Every string has a length
     final list = List<String>.filled(length, '', growable: true);
     for (var i = 0; i < length; i++) {
       list[i] = readString(null, decoder);
@@ -203,6 +219,7 @@ class BinaryReaderImpl extends BinaryReader {
   @override
   List readList([int? length]) {
     length ??= readUint32();
+    _requireBytes(length); // Every value has a type ID
     final list = List<dynamic>.filled(length, null, growable: true);
     for (var i = 0; i < length; i++) {
       list[i] = read();
@@ -227,7 +244,7 @@ class BinaryReaderImpl extends BinaryReader {
       return readUint32();
     } else if (keyType == FrameKeyType.utf8StringT) {
       final byteCount = readByte();
-      return BinaryReader.utf8Decoder.convert(viewBytes(byteCount));
+      return _decodeUtf8(viewBytes(byteCount));
     } else {
       throw HiveError('Unsupported key type. Frame might be corrupted.');
     }
@@ -238,6 +255,7 @@ class BinaryReaderImpl extends BinaryReader {
     length ??= readUint32();
     final boxNameLength = readByte();
     final boxName = String.fromCharCodes(viewBytes(boxNameLength));
+    _requireBytes(length); // Every key has a type
     final keys = List<dynamic>.filled(length, null, growable: true);
     for (var i = 0; i < length; i++) {
       keys[i] = readKey();
@@ -260,12 +278,17 @@ class BinaryReaderImpl extends BinaryReader {
   }
 
   /// Not part of public API
+  ///
+  /// If the value cannot be read, [onUnreadableValue] is called with the error
+  /// and the returned frame, which is lazy. Without it the error is thrown.
   Frame? readFrame({
     HiveCipher? cipher,
     int? keyCrc,
     bool lazy = false,
     int frameOffset = 0,
     bool verbatim = false,
+    void Function(Frame frame, Object error, StackTrace stackTrace)?
+        onUnreadableValue,
   }) {
     // frame length is stored on 4 bytes
     if (availableBytes < 4) return null;
@@ -318,10 +341,14 @@ class BinaryReaderImpl extends BinaryReader {
       frame = Frame.lazy(key);
     } else if (verbatim) {
       frame = Frame(key, viewBytes(availableBytes));
-    } else if (cipher == null) {
-      frame = Frame(key, read());
     } else {
-      frame = Frame(key, readEncrypted(cipher));
+      try {
+        frame = Frame(key, cipher == null ? read() : readEncrypted(cipher));
+      } catch (error, stackTrace) {
+        if (onUnreadableValue == null) rethrow;
+        frame = Frame.lazy(key);
+        onUnreadableValue(frame, error, stackTrace);
+      }
     }
 
     frame

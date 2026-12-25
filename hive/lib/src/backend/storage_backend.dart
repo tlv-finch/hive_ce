@@ -46,6 +46,20 @@ abstract class StorageBackend {
   Future<void> flush();
 }
 
+/// A [StorageBackend] that others can write to while the box is open, such as
+/// another tab
+abstract interface class SharedStorageBackend {
+  /// Like [StorageBackend.writeFrames], but writes nothing and throws a
+  /// [KeyTakenException] if one of the keys is stored already
+  Future<void> writeNewFrames(List<Frame> frames, {bool verbatim = false});
+
+  /// Makes the auto increment counter skip all stored keys
+  Future<void> skipStoredKeys();
+}
+
+/// Thrown by [SharedStorageBackend.writeNewFrames]
+class KeyTakenException implements Exception {}
+
 /// Abstract database manager
 abstract class BackendManagerInterface {
   /// Opens database connection and creates StorageBackend

@@ -18,6 +18,8 @@ class ChangeNotifier {
 
   /// Not part of public API
   void notify(Frame frame, {Object? deletedValue}) {
+    // Writes that were pending when the box was closed
+    if (_streamController.isClosed) return;
     _streamController.add(
       BoxEvent(
         frame.key,
@@ -38,6 +40,9 @@ class ChangeNotifier {
 
   /// Not part of public API
   Future<void> close() {
-    return _streamController.close();
+    // This only completes once all listeners are done, which paused ones never
+    // are
+    _streamController.close().ignore();
+    return Future.value();
   }
 }

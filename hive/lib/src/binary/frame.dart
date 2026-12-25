@@ -2,11 +2,15 @@ import 'package:hive_ce/hive_ce.dart';
 
 /// Not part of public API
 class Frame {
+  /// IndexedDB stores every key exactly, so the limits of the binary format do
+  /// not apply on web
+  static const _isWeb = bool.fromEnvironment('dart.library.js_interop');
+
   /// Not part of public API
   final Object key;
 
   /// Not part of public API
-  final Object? value;
+  Object? value;
 
   /// Not part of public API
   final bool deleted;
@@ -24,7 +28,7 @@ class Frame {
   Frame(this.key, this.value, {this.length, this.offset = -1})
       : lazy = false,
         deleted = false {
-    assert(assertKey(key));
+    _checkKey(key);
   }
 
   /// Not part of public API
@@ -33,7 +37,7 @@ class Frame {
         lazy = false,
         deleted = true,
         offset = -1 {
-    assert(assertKey(key));
+    _checkKey(key);
   }
 
   /// Not part of public API
@@ -41,7 +45,51 @@ class Frame {
       : value = null,
         lazy = true,
         deleted = false {
-    assert(assertKey(key));
+    _checkKey(key);
+  }
+
+  static void _checkKey(Object key) {
+    if (_isWeb) {
+      assert(assertKey(key));
+    } else {
+      validateKey(key);
+    }
+  }
+
+  /// Throws a [HiveError] if the binary format cannot store [key] exactly
+  ///
+  /// Not part of public API
+  static void validateKey(Object? key) {
+    if (key is! String) {
+      assertKey(key);
+      return;
+    }
+
+    var byteCount = 0;
+    for (var i = 0; i < key.length; i++) {
+      final unit = key.codeUnitAt(i);
+      if (unit < 0x80) {
+        byteCount++;
+      } else if (unit < 0x800) {
+        byteCount += 2;
+      } else if (unit & 0xF800 != 0xD800) {
+        byteCount += 3;
+      } else {
+        final isPair = unit < 0xDC00 &&
+            i + 1 < key.length &&
+            key.codeUnitAt(i + 1) & 0xFC00 == 0xDC00;
+        if (!isPair) {
+          throw HiveError('String keys must not contain unpaired surrogates');
+        }
+        byteCount += 4;
+        i++;
+      }
+    }
+    if (byteCount > 0xFF) {
+      throw HiveError(
+        'String keys need to be a max length of 255 UTF-8 bytes',
+      );
+    }
   }
 
   /// Not part of public API

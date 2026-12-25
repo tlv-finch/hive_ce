@@ -1,0 +1,7 @@
+# The native engine is fetched by tool/fetch_libhegel.sh; never commit it.
+native/
+.dart_tool/
+.packages
+pubspec.lock
+# libhegel's example database (when a run uses the default location).
+.hegel/

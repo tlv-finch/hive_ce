@@ -19,10 +19,13 @@ const fileDoesNotExist = false;
 ///
 /// Passing a value for [throws] will expect the build_runner console output to
 /// contain the given string
+///
+/// Passing a value for [logs] will expect the same of a successful build
 void expectGeneration({
   required Map<String, String> input,
   Map<String, Object> output = const {},
   String? throws,
+  String? logs,
   bool debug = false,
 }) {
   final projectRoot = createTestProject(input);
@@ -45,6 +48,7 @@ void expectGeneration({
     return;
   } else {
     expect(result.exitCode, 0);
+    if (logs != null) expect(result.stdout, contains(logs));
   }
 
   for (final MapEntry(:key, :value) in output.entries) {

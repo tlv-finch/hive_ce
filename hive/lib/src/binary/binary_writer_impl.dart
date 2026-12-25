@@ -210,15 +210,16 @@ class BinaryWriterImpl extends BinaryWriter {
     if (writeLength) {
       writeUint32(map.length);
     }
-    for (final key in map.keys) {
+    map.forEach((key, value) {
       write(key);
-      write(map[key]);
-    }
+      write(value);
+    });
   }
 
   /// Not part of public API
   void writeKey(dynamic key) {
     ArgumentError.checkNotNull(key);
+    Frame.validateKey(key);
 
     if (key is String) {
       writeByte(FrameKeyType.utf8StringT);
@@ -326,14 +327,23 @@ class BinaryWriterImpl extends BinaryWriter {
     } else if (value is String) {
       typeId = FrameValueType.stringT;
       write = () => writeString(value);
-    } else if (value is List || value is Set) {
-      _writeList(value as Iterable, withTypeId: withTypeId);
-      return;
-    } else if (value is Map) {
-      typeId = FrameValueType.mapT;
-      write = () => writeMap(value);
+    } else if (value is HiveList) {
+      typeId = FrameValueType.hiveListT;
+      write = () => writeHiveList(value);
     } else {
-      final resolved = typeRegistry.findAdapterForValue(value);
+      final isCollection = value is List || value is Set || value is Map;
+      final resolved = isCollection
+          ? typeRegistry.findAdapterForCollection(value)
+          : typeRegistry.findAdapterForValue(value);
+      if (resolved == null && isCollection) {
+        if (value is Map) {
+          if (withTypeId) writeTypeId(FrameValueType.mapT);
+          writeMap(value);
+        } else {
+          _writeList(value as Iterable, withTypeId: withTypeId);
+        }
+        return;
+      }
       if (resolved == null) {
         throw HiveError('Cannot write, unknown type: ${value.runtimeType}. '
             'Did you forget to register an adapter?');
@@ -351,10 +361,7 @@ class BinaryWriterImpl extends BinaryWriter {
   void _writeList(Iterable value, {bool withTypeId = true}) {
     final int typeId;
     final void Function() write;
-    if (value is HiveList) {
-      typeId = FrameValueType.hiveListT;
-      write = () => writeHiveList(value);
-    } else if (value is Uint8List) {
+    if (value is Uint8List) {
       typeId = FrameValueType.byteListT;
       write = () => writeByteList(value);
     } else if (value is List<int>) {

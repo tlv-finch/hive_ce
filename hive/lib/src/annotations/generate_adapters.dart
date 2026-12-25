@@ -1,6 +1,14 @@
 import 'package:meta/meta.dart';
 
 /// Annotation to generate TypeAdapters for the given [specs]
+///
+/// The default value of a constructor parameter is used if the field is missing
+/// in the stored object, but also if `null` was stored, even if the field is
+/// nullable.
+///
+/// An enum value that the running code does not know is read as the first value
+/// of the enum, unless another one is annotated with
+/// `@HiveField(index, defaultValue: true)`.
 @immutable
 class GenerateAdapters {
   /// Constructor

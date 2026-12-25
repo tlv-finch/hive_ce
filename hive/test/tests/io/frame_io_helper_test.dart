@@ -71,6 +71,18 @@ void main() {
       });
 
       test('returns offset if problem occurs', () {});
+
+      test('returns offset if a length is damaged', () async {
+        for (final byte in [0x7F, 0xFF]) {
+          final keystore = Keystore.debug();
+          final bytes = _getBytes(frameBytes);
+          final offset = frameBytes.first.length;
+          bytes[offset + 3] = byte;
+          final recoveryOffset = await _FrameIoHelperTest(bytes)
+              .keysFromFile('null', keystore, null, null);
+          expect(recoveryOffset, offset);
+        }
+      });
     });
 
     group('.allFromFile()', () {

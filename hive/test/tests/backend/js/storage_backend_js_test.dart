@@ -50,6 +50,24 @@ Future<IDBDatabase> _getDbWith(Map<String, Object?> content) async {
   return db;
 }
 
+class _TestStorageBackendJs extends StorageBackendJs {
+  final void Function(IDBObjectStore store)? onGetWriteStore;
+
+  _TestStorageBackendJs(
+    IDBDatabase db, {
+    this.onGetWriteStore,
+  }) : super(db, null, 'box');
+
+  @override
+  IDBObjectStore getStore(bool write) {
+    final store = super.getStore(write);
+    if (write) {
+      onGetWriteStore?.call(store);
+    }
+    return store;
+  }
+}
+
 void main() async {
   _nullDatabase = await _openDb('nullTestBox');
   group('StorageBackendJs', () {
@@ -59,10 +77,7 @@ void main() async {
 
     group('.encodeValue()', () {
       test('primitive', () {
-        final values = [
-          null, 17.25, true, 'hello', //
-          [17.25, 17.26], [true, false], ['str1', 'str2'], //
-        ];
+        final values = [null, 17.25, true, 'hello'];
         final backend = _getBackend();
         for (final value in values) {
           expect(backend.encodeValue(Frame('key', value)).dartify(), value);
@@ -72,6 +87,32 @@ void main() async {
         final buffer =
             backend.encodeValue(Frame('key', bytes)) as JSArrayBuffer;
         expect(Uint8List.view(buffer.toDart), [1, 2, 3]);
+      });
+
+      test('Uint8List views', () {
+        final backend = _getBackend();
+        final bytes = Uint8List.fromList([1, 2, 3]);
+        final prefixedBuffer = Uint8List.fromList([0x90, 0xA9, 1, 2, 3]);
+
+        for (final (view, expected) in [
+          (Uint8List.sublistView(bytes, 1, 2), [2]),
+          (Uint8List.sublistView(bytes, 0, 2), [1, 2]),
+          (Uint8List.sublistView(bytes, 1, 1), <int>[]),
+          // Buffer starts with signature, view does not
+          (Uint8List.sublistView(prefixedBuffer, 2), [1, 2, 3]),
+        ]) {
+          final encoded =
+              backend.encodeValue(Frame('key', view)) as JSArrayBuffer;
+          expect(Uint8List.view(encoded.toDart), expected);
+          expect(backend.decodeValue(encoded), expected);
+        }
+
+        // View starts with signature inside a larger buffer
+        final innerPrefixBuffer = Uint8List.fromList([1, 2, 0x90, 0xA9, 3]);
+        final prefixedView = Uint8List.sublistView(innerPrefixBuffer, 2);
+        final prefixedEncoded =
+            backend.encodeValue(Frame('key', prefixedView)) as JSArrayBuffer;
+        expect(backend.decodeValue(prefixedEncoded), [0x90, 0xA9, 3]);
       });
 
       test('crypto', () {
@@ -187,6 +228,22 @@ void main() async {
         expect(await backend.getValues(cursor: true), [1, null, 3]);
       });
 
+      test('with cursor decodes encoded values', () async {
+        final db = await _getDbWith({});
+        final backend = _getBackend(db: db);
+        await backend.writeFrames([
+          Frame('key1', 1),
+          Frame('key2', ['a', 'b']),
+        ]);
+
+        final values = await backend.getValues(cursor: true);
+        expect(values, [
+          1,
+          ['a', 'b'],
+        ]);
+        expect(values.last, isA<List<String>>());
+      });
+
       test('without cursor', () async {
         final db = await _getDbWith({'key1': 1, 'key2': null, 'key3': 3});
         final backend = _getBackend(db: db);
@@ -241,17 +298,43 @@ void main() async {
       expect(await backend.readValue(Frame('key2', null)), null);
     });
 
-    test('.writeFrames()', () async {
-      final db = await _getDbWith({});
-      final backend = _getBackend(db: db);
+    group('.writeFrames()', () {
+      test('puts, deletes, and ignores empty batches', () async {
+        final db = await _getDbWith({});
+        final backend = _getBackend(db: db);
 
-      final frames = [Frame('key1', 123), Frame('key2', null)];
-      await backend.writeFrames(frames);
-      expect(frames, [Frame('key1', 123), Frame('key2', null)]);
-      expect(await backend.getKeys(), ['key1', 'key2']);
+        final frames = [Frame('key1', 123), Frame('key2', null)];
+        await backend.writeFrames(frames);
+        expect(frames, [Frame('key1', 123), Frame('key2', null)]);
+        expect(await backend.getKeys(), ['key1', 'key2']);
 
-      await backend.writeFrames([Frame.deleted('key1')]);
-      expect(await backend.getKeys(), ['key2']);
+        await backend.writeFrames([]);
+        expect(await backend.getKeys(), ['key1', 'key2']);
+
+        await backend.writeFrames([
+          Frame.deleted('key1'),
+          Frame('key2', 'updated'),
+          Frame(10, 100),
+        ]);
+        expect(await backend.getKeys(), [10, 'key2']);
+        expect(await backend.getValues(), [100, 'updated']);
+      });
+
+      test('aborts transaction if encoding fails mid-batch', () async {
+        final db = await _getDbWith({'existing': 'before'});
+        final backend = _getBackend(db: db, registry: TypeRegistryImpl());
+
+        await expectLater(
+          backend.writeFrames([
+            Frame('existing', 'after'),
+            Frame('bad', Object()),
+          ]),
+          throwsA(isA<HiveError>()),
+        );
+
+        expect(await backend.getKeys(), ['existing']);
+        expect(await backend.getValues(), ['before']);
+      });
     });
 
     test('.compact()', () async {
@@ -263,11 +346,52 @@ void main() async {
       );
     });
 
-    test('.clear()', () async {
-      final db = await _getDbWith({'key1': 1, 'key2': 2, 'key3': 3});
-      final backend = _getBackend(db: db);
-      await backend.clear();
-      expect(await backend.getKeys(), []);
+    group('.clear()', () {
+      test('clears all keys', () async {
+        final db = await _getDbWith({'key1': 1, 'key2': 2, 'key3': 3});
+        final backend = _getBackend(db: db);
+        await backend.clear();
+        expect(await backend.getKeys(), []);
+      });
+
+      test('awaits transaction completion', () async {
+        final db = await _getDbWith({'key1': 1, 'key2': 2, 'key3': 3});
+        var completed = false;
+        final backend = _TestStorageBackendJs(
+          db,
+          onGetWriteStore: (store) {
+            store.transaction.addEventListener(
+              'complete',
+              (Event _) {
+                completed = true;
+              }.toJS,
+            );
+          },
+        );
+
+        await backend.clear();
+        expect(completed, true);
+        expect(await backend.getKeys(), []);
+      });
+
+      test('fails and preserves keys when transaction aborts', () async {
+        final db = await _getDbWith({'key1': 1, 'key2': 2, 'key3': 3});
+        final backend = _TestStorageBackendJs(
+          db,
+          onGetWriteStore: (store) {
+            // Queue a request before clear() so its success handler can queue a
+            // follow-up request that aborts the transaction after clear() runs.
+            store.count().onsuccess = (Event _) {
+              store.count().onsuccess = (Event _) {
+                store.transaction.abort();
+              }.toJS;
+            }.toJS;
+          },
+        );
+
+        await expectLater(backend.clear(), throwsStateError);
+        expect(await backend.getKeys(), ['key1', 'key2', 'key3']);
+      });
     });
 
     test('.close()', () async {

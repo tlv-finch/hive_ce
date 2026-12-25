@@ -39,6 +39,8 @@ class IndexableSkipList<K, V> {
     final existingNode = _getNode(key);
     if (existingNode != null) {
       final oldValue = existingNode.value;
+      // The comparator can treat different keys as equal
+      existingNode.key = key;
       existingNode.value = value;
       return oldValue;
     }
@@ -223,7 +225,7 @@ class IndexableSkipList<K, V> {
 }
 
 class _Node<K, V> {
-  final K? key;
+  K? key;
 
   V? value;
 
@@ -242,7 +244,7 @@ abstract class _Iterator<K, V, E> implements Iterator<E> {
   _Iterator(this.node);
 
   @override
-  bool moveNext() => (node = node!.next[0]) != null;
+  bool moveNext() => (node = node?.next[0]) != null;
 }
 
 class _KeyIterator<K, V> extends _Iterator<K, V, K> {

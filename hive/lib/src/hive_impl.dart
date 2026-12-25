@@ -28,6 +28,12 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
 
   final _boxes = HashMap<String, BoxBaseImpl>();
   final _openingBoxes = HashMap<String, Future>();
+
+  /// Boxes that are being closed or deleted. These futures never fail.
+  final _closingBoxes = HashMap<String, Future<void>>();
+
+  /// The path and collection of each open box
+  final _boxLocations = HashMap<String, (String?, String?)>();
   BackendManagerInterface? _managerOverride;
   final _secureRandom = Random.secure();
 
@@ -82,6 +88,11 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
     typedMapOrIterableCheck<E>();
 
     name = name.toLowerCase();
+    while (!isBoxOpen(name)) {
+      final pending = _openingBoxes[name] ?? _closingBoxes[name];
+      if (pending == null) break;
+      await pending;
+    }
     if (isBoxOpen(name)) {
       if (lazy) {
         return lazyBox(name);
@@ -89,18 +100,10 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
         return box(name);
       }
     } else {
-      if (_openingBoxes.containsKey(name)) {
-        await _openingBoxes[name];
-        if (lazy) {
-          return lazyBox(name);
-        } else {
-          return box(name);
-        }
-      }
-
       final completer = Completer();
       _openingBoxes[name] = completer.future;
 
+      final location = (path ?? homePath, collection);
       BoxBaseImpl<E>? newBox;
       try {
         StorageBackend backend;
@@ -139,6 +142,7 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
 
         await newBox.initialize();
         _boxes[name] = newBox;
+        _boxLocations[name] = location;
 
         completer.complete();
 
@@ -146,7 +150,11 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
 
         return newBox;
       } catch (error, stackTrace) {
-        newBox?.close().ignore();
+        try {
+          await newBox?.close();
+        } catch (_) {
+          // Keep the original error
+        }
         completer.completeError(error, stackTrace);
         rethrow;
       } finally {
@@ -251,19 +259,48 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
   }
 
   @override
-  Future<void> close() {
-    final closeFutures = _boxes.values.map((box) {
-      return box.close();
-    });
+  Future<void> close() => _forAllBoxes((box) => box.close());
 
-    return Future.wait(closeFutures);
+  Future<void> _forAllBoxes(Future<void> Function(BoxBaseImpl box) action) {
+    return Future.wait([
+      ..._closingBoxes.values,
+      for (final box in _boxes.values.toList()) action(box),
+      for (final MapEntry(key: name, value: opening)
+          in _openingBoxes.entries.toList())
+        opening.then(
+          (_) async {
+            final box = _boxes[name];
+            if (box != null) await action(box);
+          },
+          onError: (_) {}, // Reported by openBox()
+        ),
+    ]);
   }
 
   /// Not part of public API
-  void unregisterBox(String name) {
+  void unregisterBox(String name, BoxBaseImpl box) {
     name = name.toLowerCase();
-    _openingBoxes.remove(name);
+    // Another box can have been opened with this name
+    if (!identical(_boxes[name], box)) return;
     _boxes.remove(name);
+    _boxLocations.remove(name);
+  }
+
+  /// Not part of public API
+  bool isOpening(String name) => _openingBoxes.containsKey(name);
+
+  /// Makes opening or deleting the box [name] wait for [closing]
+  void trackClosing(String name, Future<void> closing) {
+    // Let the caller of close() continue first
+    FutureOr<void> done([_]) => Future.microtask(() {});
+    final tracked = Future.wait([
+      closing.then(done, onError: done),
+      if (_closingBoxes[name] case final previous?) previous,
+    ]);
+    _closingBoxes[name] = tracked;
+    tracked.whenComplete(() {
+      if (identical(_closingBoxes[name], tracked)) _closingBoxes.remove(name);
+    });
   }
 
   @override
@@ -273,22 +310,38 @@ class HiveImpl extends TypeRegistryImpl implements HiveInterface {
     String? collection,
   }) async {
     final lowerCaseName = name.toLowerCase();
+    while (true) {
+      final pending =
+          _openingBoxes[lowerCaseName] ?? _closingBoxes[lowerCaseName];
+      if (pending == null) break;
+      try {
+        await pending;
+      } catch (_) {
+        // Reported by openBox()
+      }
+    }
+
     final box = _boxes[lowerCaseName];
-    if (box != null) {
+    if (box != null && isOpenAt(lowerCaseName, path, collection)) {
       await box.deleteFromDisk();
     } else {
-      await _manager.deleteBox(lowerCaseName, path ?? homePath, collection);
+      final deleting =
+          _manager.deleteBox(lowerCaseName, path ?? homePath, collection);
+      trackClosing(lowerCaseName, deleting);
+      await deleting;
     }
   }
 
-  @override
-  Future<void> deleteFromDisk() {
-    final deleteFutures = _boxes.values.toList().map((box) {
-      return box.deleteFromDisk();
-    });
-
-    return Future.wait(deleteFutures);
+  /// Whether the open box [name] is the one at [path]
+  bool isOpenAt(String name, String? path, String? collection) {
+    if (path == null && collection == null) return true;
+    final (boxPath, boxCollection) = _boxLocations[name]!;
+    return collection == boxCollection &&
+        BackendManager.isSamePath(path ?? homePath, boxPath);
   }
+
+  @override
+  Future<void> deleteFromDisk() => _forAllBoxes((box) => box.deleteFromDisk());
 
   @override
   List<int> generateSecureKey() {

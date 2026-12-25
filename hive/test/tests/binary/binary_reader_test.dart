@@ -324,6 +324,30 @@ void main() {
       });
     });
 
+    test('keeps leading U+FEFF', () {
+      const bom = [0xEF, 0xBB, 0xBF];
+      expect(
+        fromBytes([7, 0, 0, 0, ...bom, ...bom, 97]).readString(),
+        '\uFEFF\uFEFFa',
+      );
+      expect(fromBytes([3, 0, 0, 0, ...bom]).readString(), '\uFEFF');
+      expect(
+        fromBytes([1, 0, 0, 0, 4, 0, 0, 0, ...bom, 97]).readStringList(),
+        ['\uFEFFa'],
+      );
+      expect(fromBytes([1, 4, ...bom, 97]).readKey(), '\uFEFFa');
+    });
+
+    test('does not allocate lists for damaged lengths', () {
+      const length = [255, 255, 255, 255];
+      expect(() => fromBytes(length).readList(), throwsRangeError);
+      expect(() => fromBytes(length).readStringList(), throwsRangeError);
+      expect(
+        () => fromBytes([...length, 1, 97]).readHiveList(),
+        throwsRangeError,
+      );
+    });
+
     group('.readHiveList()', () {
       test('read length', () {
         final br = fromBytes([

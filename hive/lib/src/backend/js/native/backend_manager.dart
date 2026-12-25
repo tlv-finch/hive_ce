@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:js_interop';
 import 'package:hive_ce/hive_ce.dart';
+import 'package:hive_ce/src/backend/js/native/database.dart';
 import 'package:hive_ce/src/backend/js/native/storage_backend_js.dart';
-import 'package:hive_ce/src/backend/js/native/utils.dart';
 import 'package:hive_ce/src/backend/storage_backend.dart';
 import 'package:hive_ce/src/util/logger.dart';
 import 'package:web/web.dart';
@@ -25,30 +24,11 @@ class BackendManager implements BackendManagerInterface {
     final databaseName = collection ?? name;
     final objectStoreName = collection == null ? 'box' : name;
 
-    final request = indexedDB!.open(databaseName, 1);
-    request.onupgradeneeded = (IDBVersionChangeEvent e) {
-      final db = (e.target as IDBOpenDBRequest).result as IDBDatabase;
-      if (!db.objectStoreNames.contains(objectStoreName)) {
-        db.createObjectStore(objectStoreName);
-      }
-    }.toJS;
-    var db = await request.asFuture<IDBDatabase>();
-
-    // in case the objectStore is not contained, re-open the db and
-    // update version
-    if (!db.objectStoreNames.contains(objectStoreName)) {
-      Logger.i(
-        'Creating objectStore $objectStoreName in database $databaseName...',
-      );
-      final request = indexedDB!.open(databaseName, db.version + 1);
-      request.onupgradeneeded = (IDBVersionChangeEvent e) {
-        final db = (e.target as IDBOpenDBRequest).result as IDBDatabase;
-        if (!db.objectStoreNames.contains(objectStoreName)) {
-          db.createObjectStore(objectStoreName);
-        }
-      }.toJS;
-      db = await request.asFuture<IDBDatabase>();
-    }
+    final db = await openDatabase(
+      databaseName,
+      {objectStoreName},
+      cipher: cipher,
+    );
 
     Logger.i('Got object store $objectStoreName in database $databaseName.');
 
@@ -65,19 +45,9 @@ class BackendManager implements BackendManagerInterface {
 
     // directly deleting the entire DB if a non-collection Box
     if (collection == null) {
-      await indexedDB!.deleteDatabase(databaseName).asFuture();
+      await deleteDatabase(databaseName);
     } else {
-      final request = indexedDB!.open(databaseName, 1);
-      request.onupgradeneeded = (IDBVersionChangeEvent e) {
-        final db = (e.target as IDBOpenDBRequest).result as IDBDatabase;
-        if (db.objectStoreNames.contains(objectStoreName)) {
-          db.deleteObjectStore(objectStoreName);
-        }
-      }.toJS;
-      final db = await request.asFuture<IDBDatabase>();
-      if (db.objectStoreNames.length == 0) {
-        await indexedDB!.deleteDatabase(databaseName).asFuture();
-      }
+      await deleteObjectStore(databaseName, objectStoreName);
     }
   }
 
@@ -86,25 +56,11 @@ class BackendManager implements BackendManagerInterface {
     // compatibility for old store format
     final databaseName = collection ?? name;
     final objectStoreName = collection == null ? 'box' : name;
-    // https://stackoverflow.com/a/17473952
     try {
-      var exists = true;
-      if (collection == null) {
-        final request = indexedDB!.open(databaseName, 1);
-        request.onupgradeneeded = (IDBVersionChangeEvent e) {
-          (e.target as IDBOpenDBRequest).transaction!.abort();
-          exists = false;
-        }.toJS;
-        await request.asFuture();
-      } else {
-        final request = indexedDB!.open(collection, 1);
-        request.onupgradeneeded = (IDBVersionChangeEvent e) {
-          final db = (e.target as IDBOpenDBRequest).result as IDBDatabase;
-          exists = db.objectStoreNames.contains(objectStoreName);
-        }.toJS;
-        final db = await request.asFuture<IDBDatabase>();
-        exists = db.objectStoreNames.contains(objectStoreName);
-      }
+      final db = await openExistingDatabase(databaseName);
+      if (db == null) return false;
+      final exists = db.objectStoreNames.contains(objectStoreName);
+      db.close();
       return exists;
     } catch (error) {
       return false;

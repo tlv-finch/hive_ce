@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:hive_ce/hive_ce.dart';
@@ -23,23 +24,25 @@ class FrameIoHelper extends FrameHelper {
     return File(path).readAsBytes();
   }
 
-  /// Not part of public API
+  /// Like [framesFromFile], but does not read the values
   Future<int> keysFromFile(
     String path,
     Keystore keystore,
     HiveCipher? cipher,
-    int? keyCrc,
-  ) async {
+    int? keyCrc, {
+    void Function()? onDamage,
+  }) async {
     final raf = await openFile(path);
     final fileReader = BufferedFileReader(raf);
     try {
-      return await _KeyReader(fileReader).readKeys(keystore, cipher, keyCrc);
+      return await _KeyReader(fileReader, await raf.length())
+          .readKeys(keystore, cipher, keyCrc, onDamage);
     } finally {
       await raf.close();
     }
   }
 
-  /// Not part of public API
+  /// See [framesFromBytes]
   Future<int> framesFromFile(
     String path,
     Keystore keystore,
@@ -47,6 +50,7 @@ class FrameIoHelper extends FrameHelper {
     HiveCipher? cipher,
     int? keyCrc, {
     bool verbatim = false,
+    void Function()? onDamage,
   }) async {
     final bytes = await readFile(path);
     return framesFromBytes(
@@ -56,18 +60,43 @@ class FrameIoHelper extends FrameHelper {
       cipher,
       keyCrc,
       verbatim: verbatim,
+      onDamage: onDamage,
     );
   }
 }
 
 class _KeyReader {
+  /// How much is loaded into memory to find the next intact frame
+  static const _maxSearchedBytes = 256 * 1024 * 1024;
+
   final BufferedFileReader fileReader;
+  final int fileLength;
 
   late BinaryReaderImpl _reader;
 
-  _KeyReader(this.fileReader);
+  _KeyReader(this.fileReader, this.fileLength);
 
   Future<int> readKeys(
+    Keystore keystore,
+    HiveCipher? cipher,
+    int? keyCrc,
+    void Function()? onDamage,
+  ) async {
+    while (true) {
+      final offset = await _readIntactKeys(keystore, cipher, keyCrc);
+      if (offset == -1 || onDamage == null) return offset;
+
+      final available = await fileReader
+          .loadBytes(min(fileLength - offset, _maxSearchedBytes));
+      final bytes = fileReader.peekBytes(available);
+      final next = FrameHelper.findFrame(bytes, 0, cipher, keyCrc);
+      if (next == -1) return offset;
+      onDamage();
+      fileReader.skip(next);
+    }
+  }
+
+  Future<int> _readIntactKeys(
     Keystore keystore,
     HiveCipher? cipher,
     int? keyCrc,
@@ -86,6 +115,8 @@ class _KeyReader {
       }
 
       final frameLength = _reader.peekUint32();
+      // The length is damaged. Do not try to allocate that much memory.
+      if (frameLength > fileLength - frameOffset) return frameOffset;
       if (_reader.availableBytes < frameLength) {
         final available = await _load(frameLength);
         if (available < frameLength) return frameOffset;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:hive_ce/hive_ce.dart';
@@ -7,7 +8,9 @@ import 'package:hive_ce/src/binary/binary_writer_impl.dart';
 import 'package:hive_ce/src/connect/hive_connect.dart';
 import 'package:hive_ce/src/connect/hive_connect_api.dart';
 import 'package:hive_ce/src/connect/inspectable_box.dart';
+import 'package:hive_ce/src/isolate/handler/isolated_hive_handler.dart';
 import 'package:hive_ce/src/isolate/isolated_hive_impl/impl/isolated_hive_impl_vm.dart';
+import 'package:hive_ce/src/util/type_utils.dart';
 import 'package:isolate_channel/isolate_channel.dart';
 
 /// Isolated implementation of [BoxBase]
@@ -22,9 +25,17 @@ abstract class IsolatedBoxBaseImpl<E>
   final HiveCipher? _cipher;
   final IsolateMethodChannel _channel;
   final IsolateEventChannel _eventChannel;
+  Stream? _events;
   Stream<BoxEvent>? _stream;
 
+  /// Identifies this object to the Hive isolate
+  ///
+  /// Not part of public API
+  final handle = Capability();
+
   var _open = true;
+  var _deleting = false;
+  Future<void>? _closing;
 
   /// Constructor
   IsolatedBoxBaseImpl(
@@ -38,6 +49,14 @@ abstract class IsolatedBoxBaseImpl<E>
   /// Not part of public API
   Type get valueType => E;
 
+  /// The box may still be open in the Hive isolate for others, so calls to a
+  /// closed box have to fail here
+  Future<T> _invoke<T>(String method, [Map<String, dynamic>? arguments]) async {
+    if (!_open) throw noBoxHandler(name);
+    return await _hive
+        .invoke<T>(_channel, method, {'name': name, ...?arguments});
+  }
+
   @override
   final String name;
 
@@ -45,124 +64,128 @@ abstract class IsolatedBoxBaseImpl<E>
   bool get isOpen => _open;
 
   @override
-  Future<String?> get path => _channel.invokeMethod('path', {'name': name});
+  Future<String?> get path => _invoke('path');
 
   @override
-  Future<List> get keys => _channel.invokeMethod('keys', {'name': name});
+  Future<List> get keys => _invoke('keys');
 
   @override
-  Future<int> get length => _channel.invokeMethod('length', {'name': name});
+  Future<int> get length => _invoke('length');
 
   @override
-  Future<bool> get isEmpty => _channel.invokeMethod('isEmpty', {'name': name});
+  Future<bool> get isEmpty => _invoke('isEmpty');
 
   @override
-  Future<bool> get isNotEmpty =>
-      _channel.invokeMethod('isNotEmpty', {'name': name});
+  Future<bool> get isNotEmpty => _invoke('isNotEmpty');
 
   @override
-  Future keyAt(int index) =>
-      _channel.invokeMethod('keyAt', {'name': name, 'index': index});
+  Future keyAt(int index) => _invoke('keyAt', {'index': index});
 
   @override
   Stream<BoxEvent> watch({dynamic key}) {
-    final stream = _stream ??=
-        _eventChannel.receiveBroadcastStream(identityHashCode(this)).map(
-              (event) => BoxEvent(
-                event['key'],
-                _readValue(event['value']),
-                event['deleted'],
-              ),
-            );
+    if (!_open) throw noBoxHandler(name);
+    final events = _events ??= _eventChannel.receiveBroadcastStream(handle);
+    final stream = _stream ??= events.map(
+      (event) => BoxEvent(
+        event['key'],
+        _readValue(event['value']),
+        event['deleted'],
+      ),
+    );
     return stream.where((event) => key == null || event.key == key);
   }
 
   @override
-  Future<bool> containsKey(dynamic key) =>
-      _channel.invokeMethod('containsKey', {'name': name, 'key': key});
+  Future<bool> containsKey(dynamic key) => _invoke('containsKey', {'key': key});
 
   @override
-  Future<void> put(dynamic key, E value) => _channel.invokeMethod(
-        'put',
-        {'name': name, 'key': key, 'value': _writeValue(value)},
-      );
+  Future<void> put(dynamic key, E value) =>
+      _invoke('put', {'key': key, 'value': _writeValue(value)});
 
   @override
-  Future<void> putAt(int index, E value) => _channel.invokeMethod(
-        'putAt',
-        {'name': name, 'index': index, 'value': _writeValue(value)},
-      );
+  Future<void> putAt(int index, E value) =>
+      _invoke('putAt', {'index': index, 'value': _writeValue(value)});
 
   @override
-  Future<void> putAll(Map<dynamic, E> entries) => _channel.invokeMethod(
+  Future<void> putAll(Map<dynamic, E> entries) => _invoke(
         'putAll',
         {
-          'name': name,
           'entries':
               entries.map((key, value) => MapEntry(key, _writeValue(value))),
         },
       );
 
   @override
-  Future<int> add(E value) =>
-      _channel.invokeMethod('add', {'name': name, 'value': _writeValue(value)});
+  Future<int> add(E value) => _invoke('add', {'value': _writeValue(value)});
 
   @override
-  Future<List<int>> addAll(Iterable<E> values) => _channel.invokeMethod(
-        'addAll',
-        {'name': name, 'values': values.map(_writeValue).toList()},
-      );
+  Future<List<int>> addAll(Iterable<E> values) =>
+      _invoke('addAll', {'values': values.map(_writeValue).toList()});
 
   @override
-  Future<void> delete(dynamic key) =>
-      _channel.invokeMethod('delete', {'name': name, 'key': key});
+  Future<void> delete(dynamic key) => _invoke('delete', {'key': key});
 
   @override
-  Future<void> deleteAt(int index) =>
-      _channel.invokeMethod('deleteAt', {'name': name, 'index': index});
+  Future<void> deleteAt(int index) => _invoke('deleteAt', {'index': index});
 
   @override
   Future<void> deleteAll(Iterable keys) =>
-      _channel.invokeMethod('deleteAll', {'name': name, 'keys': keys.toList()});
+      _invoke('deleteAll', {'keys': keys.toList()});
 
   @override
-  Future<void> compact() => _channel.invokeMethod('compact', {'name': name});
+  Future<void> compact() => _invoke('compact');
 
   @override
-  Future<int> clear() => _channel.invokeMethod('clear', {'name': name});
+  Future<int> clear() => _invoke('clear');
 
   @override
-  Future<void> close() async {
+  Future<void> close() {
+    if (!_open) return _closing ?? Future.value();
+    return _closing = _close('closeBox');
+  }
+
+  @override
+  Future<void> deleteFromDisk() {
+    if (!_open && (_closing == null || _deleting)) {
+      return _closing ?? Future.value();
+    }
+    _deleting = true;
+    return _closing = _close('deleteBox');
+  }
+
+  Future<void> _close(String method) async {
+    markClosed();
+    // The port of the stream is only closed by the end of the stream, which is
+    // not received without a listener
+    _events?.listen(null, onError: (_) {});
+    try {
+      await _hive.closeBox(this, method);
+    } finally {
+      _closing = null;
+    }
+  }
+
+  /// Not part of public API
+  void markClosed() {
     if (!_open) return;
-    await _channel.invokeMethod('close', {'name': name});
     _open = false;
-    await _hive.unregisterBox(name);
+    _hive.unregisterBox(this);
     HiveConnect.unregisterBox(this);
   }
 
   @override
-  Future<void> deleteFromDisk() async {
-    if (!_open) return;
-    await _channel.invokeMethod('deleteFromDisk', {'name': name});
-    _open = false;
-    await _hive.unregisterBox(name);
-  }
-
-  @override
-  Future<void> flush() => _channel.invokeMethod('flush', {'name': name});
+  Future<void> flush() => _invoke('flush');
 
   @override
   Future<E?> get(dynamic key, {E? defaultValue}) async {
-    final result =
-        await _channel.invokeMethod('get', {'name': name, 'key': key});
+    final result = await _invoke('get', {'key': key});
     if (result == defaultValuePlaceholder) return defaultValue;
     return _readValue(result);
   }
 
   @override
   Future<E?> getAt(int index) async {
-    final bytes =
-        await _channel.invokeMethod('getAt', {'name': name, 'index': index});
+    final bytes = await _invoke('getAt', {'index': index});
     return _readValue(bytes);
   }
 
@@ -179,13 +202,58 @@ abstract class IsolatedBoxBaseImpl<E>
   E? _readValue(Uint8List? bytes) {
     if (bytes == null) return null;
     final reader = BinaryReaderImpl(bytes, _hive);
-    final E? value;
+    final Object? value;
     if (_cipher != null) {
       value = reader.readEncrypted(_cipher);
     } else {
       value = reader.read();
     }
-    return value;
+    return restoreCollectionType<E>(value) as E?;
+  }
+
+  /// Whether the box has values, and none of them was written with the cipher
+  ///
+  /// Not part of public API
+  Future<bool> hasOnlyForeignValues() async {
+    final length = await this.length;
+    if (length == 0) return false;
+    if (!_isForeign(await _invoke('getAt', {'index': 0}))) return false;
+
+    if (!lazy) {
+      final values = await _invoke<List>('values');
+      return values.cast<Uint8List?>().every(_isForeign);
+    }
+    for (var i = 1; i < length; i++) {
+      if (!_isForeign(await _invoke('getAt', {'index': i}))) return false;
+    }
+    return true;
+  }
+
+  /// Whether [bytes] were certainly not written with the cipher
+  bool _isForeign(Uint8List? bytes) {
+    if (bytes == null) return false;
+
+    final Uint8List decrypted;
+    try {
+      final out = Uint8List(bytes.length);
+      final length = _cipher!.decrypt(bytes, 0, bytes.length, out, 0);
+      decrypted = Uint8List.sublistView(out, 0, length);
+    } catch (_) {
+      return true;
+    }
+
+    // Other bytes can look like valid padding by chance. Values of types with
+    // no adapter cannot be parsed, so failing to parse alone proves nothing.
+    return !_isValue(decrypted) && _isValue(bytes);
+  }
+
+  bool _isValue(Uint8List bytes) {
+    try {
+      final reader = BinaryReaderImpl(bytes, _hive)..read();
+      return reader.availableBytes == 0;
+    } catch (_) {
+      return false;
+    }
   }
 
   @override
@@ -193,8 +261,7 @@ abstract class IsolatedBoxBaseImpl<E>
 
   @override
   Future<Iterable<InspectorFrame>> getFrames() async {
-    final result =
-        await _channel.invokeListMethod<Map>('getFrames', {'name': name});
+    final result = (await _invoke<List>('getFrames')).cast<Map>();
     return result
         .map((e) => e.cast<String, dynamic>())
         .map(InspectorFrame.fromJson)
@@ -219,24 +286,22 @@ class IsolatedBoxImpl<E> extends IsolatedBoxBaseImpl<E>
 
   @override
   Future<Iterable<E>> get values async {
-    final bytes =
-        await _channel.invokeListMethod<Uint8List>('values', {'name': name});
+    final bytes = (await _invoke<List>('values')).cast<Uint8List>();
     return bytes.map(_readValue).cast<E>();
   }
 
   @override
   Future<Iterable<E>> valuesBetween({dynamic startKey, dynamic endKey}) async {
-    final bytes = await _channel.invokeListMethod<Uint8List>(
+    final bytes = await _invoke<List>(
       'valuesBetween',
-      {'name': name, 'startKey': startKey, 'endKey': endKey},
+      {'startKey': startKey, 'endKey': endKey},
     );
-    return bytes.map(_readValue).cast<E>();
+    return bytes.cast<Uint8List>().map(_readValue).cast<E>();
   }
 
   @override
   Future<Map<dynamic, E>> toMap() async {
-    final bytes = await _channel
-        .invokeMapMethod<dynamic, Uint8List>('toMap', {'name': name});
+    final bytes = (await _invoke<Map>('toMap')).cast<dynamic, Uint8List>();
     return bytes.map((key, value) => MapEntry(key, _readValue(value) as E));
   }
 }

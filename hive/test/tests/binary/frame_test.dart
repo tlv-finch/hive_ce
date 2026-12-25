@@ -42,6 +42,21 @@ void main() {
         expect(() => Frame.deleted('a' * 256), throwsHiveError());
       });
 
+      // The limits of the binary format do not apply on web
+      test('string keys that cannot be stored exactly', testOn: 'vm', () {
+        Frame('漢' * 85, null);
+        expect(() => Frame('漢' * 86, null), throwsHiveError(['255 UTF-8']));
+        expect(() => Frame.lazy('漢' * 86), throwsHiveError(['255 UTF-8']));
+
+        Frame('😀' * 63, null);
+        expect(() => Frame('😀' * 64, null), throwsHiveError(['255 UTF-8']));
+
+        for (final key in ['x\uD83D', '\uD83Dx', '\uDE00', '\uDE00\uD83D']) {
+          expect(() => Frame(key, null), throwsHiveError(['surrogates']));
+          expect(() => Frame.deleted(key), throwsHiveError(['surrogates']));
+        }
+      });
+
       test('non int or string keys', () {
         expect(() => Frame(true, null), throwsHiveError());
         expect(() => Frame(Object(), null), throwsHiveError());

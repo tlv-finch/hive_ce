@@ -10,6 +10,10 @@ abstract class IsolateNameServer {
 
   /// Registers a [SendPort] with a given name
   ///
+  /// This must return false and keep the existing mapping if the name is already
+  /// taken. IsolatedHive relies on that when isolates initialize at the same
+  /// time.
+  ///
   /// This accepts [dynamic] to maintain web compatibility
   bool registerPortWithName(dynamic port, String name);
 

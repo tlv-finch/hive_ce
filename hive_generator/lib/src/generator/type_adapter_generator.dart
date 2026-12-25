@@ -54,6 +54,14 @@ class TypeAdapterGenerator extends GeneratorForAnnotation<HiveType> {
     final setters = getAccessorsResult.setters;
     _verifyFieldIndices(setters);
 
+    // The number of fields is stored in a single byte
+    if (!cls.thisType.isEnum && getters.length > 255) {
+      throw HiveError(
+        '${cls.displayName} has ${getters.length} fields, but a class can only '
+        'have 255.',
+      );
+    }
+
     adapterName ??= generateAdapterName(cls.displayName);
     final builder = cls.thisType.isEnum
         ? EnumAdapterBuilder(cls, getters)
@@ -98,6 +106,7 @@ class TypeAdapterGenerator extends GeneratorForAnnotation<HiveType> {
         .toSet();
 
     final accessorNames = <String>{};
+    final skippedFieldNames = <String>{};
 
     final supertypes = cls.allSupertypes.map((it) => it.element);
     for (final type in [cls, ...supertypes]) {
@@ -122,12 +131,23 @@ class TypeAdapterGenerator extends GeneratorForAnnotation<HiveType> {
             accessor is GetterElement &&
             accessor.correspondingSetter == null &&
             !constructorFields.contains(accessor.displayName)) {
+          final annotation =
+              getHiveFieldAnn(accessor.variable) ?? getHiveFieldAnn(accessor);
+          if (annotation != null) skippedFieldNames.add(accessor.displayName);
           continue;
         }
 
         // The display name does not have the trailing '=' for setters
         accessorNames.add(accessor.displayName);
       }
+    }
+
+    for (final name in skippedFieldNames.difference(accessorNames)) {
+      log.warning(
+        '${cls.displayName}.$name is annotated with @HiveField but will not be '
+        'stored, because it has no setter and is not a parameter of the '
+        'unnamed constructor. Add one of them or remove the annotation.',
+      );
     }
 
     return accessorNames;

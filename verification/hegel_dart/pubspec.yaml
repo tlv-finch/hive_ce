@@ -1,0 +1,19 @@
+name: hegel
+description: >-
+  Dart frontend for Hegel (hegel.dev), Antithesis's property-based testing
+  library family. Drives the native libhegel engine through its C ABI with
+  dart:ffi.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.4.0
+
+dependencies:
+  ffi: ^2.1.0
+  meta: ^1.9.0
+  # Only `package:hegel/test.dart` (the hegelTest helper) imports it.
+  test: ^1.24.0
+
+dev_dependencies:
+  lints: ^4.0.0

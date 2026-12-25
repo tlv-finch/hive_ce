@@ -9,19 +9,22 @@ class RawObjectWriter extends BinaryWriterImpl {
 
   @override
   void write<T>(T value, {bool withTypeId = true}) {
+    final isCollection = value is List || value is Set || value is Map;
+    final resolved = value == null || value is HiveList
+        ? null
+        : isCollection
+            ? typeRegistry.findAdapterForCollection(value)
+            : typeRegistry.findAdapterForValue(value);
     if (value == null ||
         value is int ||
         value is double ||
         value is bool ||
         value is String ||
-        value is List ||
-        value is Set ||
-        value is Map) {
+        (isCollection && resolved == null)) {
       super.write(value, withTypeId: withTypeId);
       return;
     }
 
-    final resolved = typeRegistry.findAdapterForValue(value);
     if (resolved == null) {
       throw HiveError('Cannot write, unknown type: ${value.runtimeType}. '
           'Did you forget to register an adapter?');

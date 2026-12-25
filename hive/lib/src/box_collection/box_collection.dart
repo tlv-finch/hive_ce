@@ -7,6 +7,7 @@ import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/box_collection/box_collection_stub.dart'
     as implementation;
 import 'package:hive_ce/src/hive_impl.dart';
+import 'package:hive_ce/src/util/logger.dart';
 
 /// TODO: Document this!
 class BoxCollection implements implementation.BoxCollection {
@@ -54,18 +55,23 @@ class BoxCollection implements implementation.BoxCollection {
         'Box with name $name is not in the known box names of this collection.',
       );
     }
-    final i = _openBoxes.indexWhere((box) => box.name == name);
+    final boxIdentifier = _boxIdentifier(name);
+    _openBoxes.removeWhere((box) => _hiveBoxes[box.name]?.isOpen == false);
+    final i = _openBoxes.indexWhere(
+      (box) => box.name == boxIdentifier && box is CollectionBox<V>,
+    );
     if (i != -1) {
       return _openBoxes[i] as CollectionBox<V>;
     }
-    final boxIdentifier = '${this.name}_$name';
     final box = boxCreator?.call(boxIdentifier, this) as CollectionBox<V>? ??
         CollectionBox<V>(boxIdentifier, this);
+    final directory = _directories[boxIdentifier] =
+        await _directoryOf(name, preload: preload);
     if (preload) {
-      box._cachedBox = await Hive.openBox(
+      _hiveBoxes[box.name] = box._cachedBox = await Hive.openBox(
         box.name,
         encryptionCipher: _cipher,
-        collection: name,
+        collection: directory,
       );
     }
     _openBoxes.add(box);
@@ -74,6 +80,33 @@ class BoxCollection implements implementation.BoxCollection {
 
   final List<CollectionBox> _openBoxes = [];
 
+  final _directories = <String, String>{};
+
+  final _hiveBoxes = <String, BoxBase>{};
+
+  String _boxIdentifier(String boxName) => '${name}_$boxName';
+
+  /// The directory suffix of a box. Up to 2.19.3 a preloaded box was stored
+  /// under the name of the box instead of that of the collection, so a box is
+  /// opened from wherever it exists.
+  Future<String> _directoryOf(String boxName, {required bool preload}) async {
+    // This is internal access
+    final hive = Hive as HiveImpl;
+    final identifier = _boxIdentifier(boxName);
+    final exists = await hive.boxExists(identifier, collection: name);
+    final existsPreloaded =
+        await hive.boxExists(identifier, collection: boxName);
+    if (exists && existsPreloaded && boxName != name) {
+      Logger.w(
+        'WARNING: The box $boxName of the collection $name exists twice, once'
+        ' written with preload and once without. Only the one written with'
+        ' preload: $preload is used.',
+      );
+    }
+    if (exists != existsPreloaded) return exists ? name : boxName;
+    return preload ? boxName : name;
+  }
+
   @override
   Future<void> transaction(
     Future<void> Function() action, {
@@ -81,12 +114,13 @@ class BoxCollection implements implementation.BoxCollection {
     bool readOnly = false,
   }) async {
     await runZoned(() async {
+      final boxNames =
+          CollectionBox.transactionBoxes[Zone.current] = <String>{};
       try {
-        CollectionBox.transactionBoxes[Zone.current] = <String>{};
         await action();
       } finally {
         final flushFutures = <Future<void>>[];
-        for (final boxName in CollectionBox.transactionBoxes[Zone.current]!) {
+        for (final boxName in boxNames) {
           final i = _openBoxes.indexWhere((box) => box.name == boxName);
           if (i != -1) {
             flushFutures.add(_openBoxes[i].flush());
@@ -107,9 +141,22 @@ class BoxCollection implements implementation.BoxCollection {
   }
 
   @override
-  Future<void> deleteFromDisk() => Future.wait(
-        boxNames.map(Hive.deleteBoxFromDisk),
-      );
+  Future<void> deleteFromDisk() async {
+    // This is internal access
+    final hive = Hive as HiveImpl;
+    _openBoxes.clear();
+    for (final boxName in boxNames) {
+      final identifier = _boxIdentifier(boxName);
+      // An open box would be deleted instead of the one in the directory asked
+      // for
+      await hive.getBoxWithoutCheckInternal(identifier)?.close();
+      // See [_directoryOf]
+      for (final directory in {name, boxName}) {
+        await hive.deleteBoxFromDisk(identifier, collection: directory);
+      }
+    }
+    await hive.deleteBoxFromDisk(_badKeyBox.name);
+  }
 }
 
 /// represents a [Box] being part of a [BoxCollection]
@@ -127,10 +174,11 @@ class CollectionBox<V> implements implementation.CollectionBox<V> {
   BoxBase? _cachedBox;
 
   Future<BoxBase> _getBox() async {
-    return _cachedBox ??= await Hive.openLazyBox<V>(
+    return _cachedBox ??=
+        boxCollection._hiveBoxes[name] = await Hive.openLazyBox<V>(
       name,
       encryptionCipher: boxCollection._cipher,
-      collection: boxCollection.name,
+      collection: boxCollection._directories[name] ?? boxCollection.name,
     );
   }
 
@@ -196,7 +244,7 @@ class CollectionBox<V> implements implementation.CollectionBox<V> {
   @override
   Future<void> put(String key, V val, [Object? transaction]) async {
     if (val == null) {
-      return delete(key);
+      return await delete(key);
     }
     final box = await _getBox();
     await box.put(_toHiveKey(key), val);
@@ -236,23 +284,20 @@ class CollectionBox<V> implements implementation.CollectionBox<V> {
   }
 
   Future<void> _flushOrMark() async {
-    final zone = _getTransactionZone();
-    if (zone == null) {
+    final boxNames = _getTransactionBoxes();
+    if (boxNames == null) {
       await flush();
     } else {
-      transactionBoxes[zone]!.add(name);
+      boxNames.add(name);
     }
   }
 
-  Zone? _getTransactionZone([Zone? testZone]) {
+  Set<String>? _getTransactionBoxes([Zone? testZone]) {
     testZone ??= Zone.current;
     if (testZone == Zone.root) {
       return null;
     }
-    if (transactionBoxes.keys.contains(testZone)) {
-      return testZone;
-    }
-    return _getTransactionZone(testZone.parent);
+    return transactionBoxes[testZone] ?? _getTransactionBoxes(testZone.parent);
   }
 
   static const _maxKeyLength = 255;

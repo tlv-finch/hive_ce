@@ -51,7 +51,13 @@ Future _performTest(bool lazy, {required TestType type}) async {
       await box.close();
     }
 
-    expect(await boxFile.readAsBytes(), getFrameBytes(subFrames));
+    // Compaction removes tombstones, except the one with the highest int key
+    final lastDeleted =
+        subFrames.where((f) => f.deleted && f.key is int).lastOrNull;
+    expect(
+      await boxFile.readAsBytes(),
+      getFrameBytes(subFrames.where((f) => !f.deleted || f == lastDeleted)),
+    );
   }
 }
 

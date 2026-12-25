@@ -1,3 +1,14 @@
+## Unreleased
+
+- Fixes about 100 bugs found with property-based tests. See `verification/FINDINGS.md`
+- Recovery keeps the entries after a damaged one
+- Opening a box with the wrong encryption key throws instead of deleting its content
+- The lock file is kept when a box is closed
+- String keys are limited to 255 UTF-8 bytes in release mode as well. Longer keys damaged the box
+- `IsolatedHive.init()` throws if the registered Hive isolate does not respond, instead of waiting forever
+- `IsolatedBox.close()` does not close the box for other isolates
+- `BoxCollection` on web encrypts new values if a cipher is given
+
 ## 2.19.3
 
 - IsolatedHive: Handles stale send ports on hot restart

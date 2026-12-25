@@ -18,13 +18,15 @@ class BoxEvent {
   @override
   bool operator ==(Object other) {
     if (other is BoxEvent) {
-      return other.key == key && other.value == value;
+      return other.key == key &&
+          other.value == value &&
+          other.deleted == deleted;
     }
     return false;
   }
 
   @override
-  int get hashCode => runtimeType.hashCode ^ key.hashCode ^ value.hashCode;
+  int get hashCode => Object.hash(runtimeType, key, value, deleted);
 }
 
 /// Boxes contain all of your data. In the browser, each box has its own
@@ -103,7 +105,7 @@ abstract class BoxBase<E> {
 
   /// Deletes the n-th key from the box.
   ///
-  /// If it does not exist, nothing happens.
+  /// Throws a [RangeError] if it does not exist.
   Future<void> deleteAt(int index);
 
   /// Deletes all the given [keys] from the box.

@@ -1,0 +1,11 @@
+name: hive_web
+description: A page over hive_ce's IndexedDB backend for Bombadil to explore.
+publish_to: none
+
+environment:
+  sdk: ^3.4.0
+
+dependencies:
+  hive_ce:
+    path: ../../hive
+  web: ">=0.5.0 <2.0.0"

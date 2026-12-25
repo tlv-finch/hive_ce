@@ -43,6 +43,17 @@ class BufferedFileReader {
     _bufferOffset += bytes;
   }
 
+  /// Moves to [offset] in the file without loading the bytes in between
+  ///
+  /// Not part of public API
+  Future<void> seekTo(int offset) async {
+    assert(offset >= 0);
+    await file!.setPosition(offset);
+    _bufferOffset = 0;
+    _bufferSize = 0;
+    _fileOffset = offset;
+  }
+
   /// Not part of public API
   @pragma('vm:prefer-inline')
   @pragma('dart2js:tryInline')

@@ -1,9 +1,11 @@
+import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/binary/binary_reader_impl.dart';
 import 'package:hive_ce/src/binary/binary_writer_impl.dart';
 import 'package:hive_ce/src/binary/frame.dart';
+import 'package:hive_ce/src/binary/raw_object_writer.dart';
 import 'package:hive_ce/src/object/hive_object.dart';
 import 'package:hive_ce/src/registry/type_registry_impl.dart';
 import 'package:hive_ce/src/util/logger.dart';
@@ -11,6 +13,7 @@ import 'package:mocktail/mocktail.dart';
 import 'package:test/test.dart';
 
 import '../../util/print_utils.dart';
+import '../common.dart';
 import '../frames.dart';
 import '../mocks.dart';
 
@@ -20,6 +23,42 @@ BinaryWriterImpl getWriter() => BinaryWriterImpl(TypeRegistryImpl());
 
 BinaryReaderImpl fromBytes(List<int> bytes) {
   return BinaryReaderImpl(Uint8List.fromList(bytes), TypeRegistryImpl());
+}
+
+class NamedList extends ListBase<int> {
+  NamedList(this.name);
+
+  final String name;
+  final _list = <int>[];
+
+  @override
+  int get length => _list.length;
+
+  @override
+  set length(int value) => _list.length = value;
+
+  @override
+  void add(int element) => _list.add(element);
+
+  @override
+  int operator [](int index) => _list[index];
+
+  @override
+  void operator []=(int index, int value) => _list[index] = value;
+}
+
+class NamedListAdapter extends TypeAdapter<NamedList> {
+  @override
+  final typeId = 0;
+
+  @override
+  NamedList read(BinaryReader reader) =>
+      NamedList(reader.readString())..addAll(reader.readIntList());
+
+  @override
+  void write(BinaryWriter writer, NamedList obj) => writer
+    ..writeString(obj.name)
+    ..writeIntList(obj);
 }
 
 void main() {
@@ -379,6 +418,29 @@ void main() {
         FrameValueType.stringT, 2, 0, 0, 0, 0x68, 0x69, //
         FrameValueType.boolT, 1, //
       ]);
+    });
+
+    test('.writeMap() writes values that cannot be looked up', () {
+      final bw = getWriter()..writeMap({double.nan: true}, writeLength: false);
+      expect(bw.toBytes().skip(9), [FrameValueType.boolT, 1]);
+    });
+
+    test('.writeKey() rejects keys that cannot be stored exactly', () {
+      for (final key in ['a' * 256, 'x\uD83D', -1, 0x100000000, 1.5]) {
+        expect(() => getWriter().writeKey(key), throwsHiveError());
+      }
+    });
+
+    test('uses adapters for custom collections', () {
+      final registry = TypeRegistryImpl()..registerAdapter(NamedListAdapter());
+      final list = NamedList('name')..add(1);
+
+      final bw = BinaryWriterImpl(registry)..write([list]);
+      final result = BinaryReaderImpl(bw.toBytes(), registry).read() as List;
+      expect((result.single as NamedList).name, 'name');
+
+      final raw = RawObjectWriter(registry)..write(list);
+      expect(raw.toBytes().first, 32);
     });
 
     group('.writeHiveList()', () {

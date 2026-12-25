@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:math';
 
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/binary/frame.dart';
@@ -18,9 +19,27 @@ class KeyTransaction<E> {
   /// The frames that have been deleted
   final Map<dynamic, Frame> deleted = HashMap();
 
+  /// The HiveLists that contained the deleted objects
+  final Map<HiveObjectMixin, Map<HiveList, int>> hiveLists = HashMap.identity();
+
+  /// Whether this transaction cleared the box
+  final bool isClear;
+
+  /// How much this transaction added to [Keystore.deletedEntries]
+  var deletedEntries = 0;
+
+  /// The auto increment counter before the box was cleared
+  var autoIncrement = -1;
+
   /// Not part of public API
   @visibleForTesting
-  KeyTransaction();
+  KeyTransaction({this.isClear = false});
+
+  void _rememberHiveLists(Object? value) {
+    if (value is HiveObjectMixin && value.hiveLists.isNotEmpty) {
+      hiveLists[value] = Map.of(value.hiveLists);
+    }
+  }
 }
 
 /// Not part of public API
@@ -38,9 +57,18 @@ class Keystore<E> {
   var _deletedEntries = 0;
   var _autoIncrement = -1;
 
+  /// The entries in [deletedEntries] that the running compaction removes
+  var _compactedEntries = 0;
+
+  /// The deleted frame with the highest integer key that HiveLists may refer to
+  Frame? _lastDeleted;
+
+  final KeyComparator _keyComparator;
+
   /// Not part of public API
   Keystore(this._box, this._notifier, KeyComparator? keyComparator)
-      : _store = IndexableSkipList(keyComparator ?? defaultKeyComparator);
+      : _keyComparator = keyComparator ?? defaultKeyComparator,
+        _store = IndexableSkipList(keyComparator ?? defaultKeyComparator);
 
   /// Not part of public API
   factory Keystore.debug({
@@ -69,9 +97,48 @@ class Keystore<E> {
   /// Not part of public API
   Iterable<Frame> get frames => _store.values;
 
-  /// Not part of public API
+  /// The frames a compaction has to keep. This includes the old values of
+  /// pending transactions, which are restored if the transaction fails or the
+  /// app is killed.
+  ///
+  /// Has to be iterated once no write is running.
+  Iterable<Frame> framesForCompaction() sync* {
+    _compactedEntries = _deletedEntries;
+
+    var lastKey = -1;
+    for (final frame in _store.values) {
+      final key = frame.key;
+      if (key is int && key > lastKey && frame.offset != -1) lastKey = key;
+      yield frame;
+    }
+
+    for (final transaction in transactions) {
+      _compactedEntries -= transaction.deletedEntries;
+      yield* transaction.deleted.values;
+    }
+
+    // Without this, the key would be used again after the box is reopened and
+    // HiveLists that contained the object would contain the new one
+    final lastDeleted = _lastDeleted;
+    if (lastDeleted != null && (lastDeleted.key as int) > lastKey) {
+      yield lastDeleted;
+    } else {
+      // It is not in the compacted file
+      _lastDeleted = null;
+    }
+  }
+
+  /// Subtracts the entries that a compaction of [framesForCompaction] removed
   void resetDeletedEntries() {
-    _deletedEntries = 0;
+    _deletedEntries -= max(_compactedEntries, 0);
+    _compactedEntries = 0;
+  }
+
+  /// Not part of public API
+  int resetAutoIncrement() {
+    final autoIncrement = _autoIncrement;
+    _autoIncrement = -1;
+    return autoIncrement;
   }
 
   /// Not part of public API
@@ -128,15 +195,15 @@ class Keystore<E> {
   Iterable<E> getValuesBetween([dynamic startKey, dynamic endKey]) sync* {
     Iterable<Frame> iterable;
     if (startKey != null) {
+      if (endKey != null && _keyComparator(startKey, endKey) > 0) endKey = null;
       iterable = _store.valuesFromKey(startKey);
     } else {
       iterable = _store.values;
     }
 
     for (final frame in iterable) {
+      if (endKey != null && _keyComparator(frame.key, endKey) > 0) break;
       yield frame.value as E;
-
-      if (frame.key == endKey) break;
     }
   }
 
@@ -150,27 +217,41 @@ class Keystore<E> {
     final value = frame.value;
     Frame? deletedFrame;
 
+    final key = frame.key;
     if (!frame.deleted) {
-      final key = frame.key;
-      if (key is int && key > _autoIncrement) {
+      // Lazy boxes update the counter before the frame is written
+      if (!lazy && key is int && key > _autoIncrement) {
         _autoIncrement = key;
       }
 
-      if (value is HiveObjectMixin) {
-        value.init(key, _box);
+      if (!lazy && value is HiveObjectMixin) {
+        final previous = _store.get(key)?.value;
+        value.initStored(
+          key,
+          _box,
+          previous: previous is HiveObjectMixin ? previous : null,
+        );
       }
 
       deletedFrame = _store.insert(key, lazy ? frame.toLazy() : frame);
     } else {
-      deletedFrame = _store.delete(frame.key);
+      deletedFrame = _store.delete(key);
+
+      // Compaction keeps this frame without the deleted one
+      final isKept = !notify && deletedFrame == null;
+      if (key is int && (isKept || deletedFrame?.value is HiveObjectMixin)) {
+        if (isKept) updateAutoIncrement(key);
+        if (key >= (_lastDeleted?.key as int? ?? 0)) _lastDeleted = frame;
+      }
     }
 
-    if (deletedFrame != null) {
-      _deletedEntries++;
-      if (deletedFrame.value is HiveObjectMixin &&
-          !identical(deletedFrame.value, value)) {
-        (deletedFrame.value as HiveObjectMixin).dispose();
-      }
+    // The frame of a key that did not exist can be removed itself
+    if (deletedFrame != null || frame.deleted) _deletedEntries++;
+
+    final deletedValue = deletedFrame?.value;
+    if (deletedValue is HiveObjectMixin && !identical(deletedValue, value)) {
+      if (value is HiveObjectMixin) deletedValue.moveHiveListsTo(value);
+      deletedValue.dispose();
     }
 
     if (notify && (!frame.deleted || deletedFrame != null)) {
@@ -183,9 +264,12 @@ class Keystore<E> {
   /// Not part of public API
   bool beginTransaction(List<Frame> newFrames) {
     final transaction = KeyTransaction<E>();
+    final deletedEntries = _deletedEntries;
     for (final frame in newFrames) {
       if (!frame.deleted) {
         transaction.added.add(frame.key);
+      } else {
+        transaction._rememberHiveLists(_store.get(frame.key)?.value);
       }
 
       final deletedFrame = insert(frame);
@@ -193,6 +277,8 @@ class Keystore<E> {
         transaction.deleted[frame.key] = deletedFrame;
       }
     }
+
+    transaction.deletedEntries = _deletedEntries - deletedEntries;
 
     if (transaction.added.isNotEmpty || transaction.deleted.isNotEmpty) {
       transactions.add(transaction);
@@ -202,51 +288,89 @@ class Keystore<E> {
     }
   }
 
+  /// Clears the keystore in a transaction and returns the number of entries
+  int beginClear() {
+    final transaction = KeyTransaction<E>(isClear: true)
+      ..deletedEntries = _deletedEntries
+      ..autoIncrement = _autoIncrement;
+    for (final frame in frames) {
+      transaction.deleted[frame.key] = frame;
+      transaction._rememberHiveLists(frame.value);
+    }
+    for (final pending in transactions) {
+      pending.deletedEntries = 0;
+    }
+
+    final count = clear();
+    transactions.add(transaction);
+    return count;
+  }
+
   /// Not part of public API
   void commitTransaction() {
     transactions.removeFirst();
   }
 
+  KeyTransaction<E>? _findPendingTransaction(dynamic key) {
+    for (final t in transactions) {
+      if (t.isClear || t.deleted.containsKey(key) || t.added.contains(key)) {
+        return t;
+      }
+    }
+    return null;
+  }
+
   /// Not part of public API
   void cancelTransaction() {
     final canceled = transactions.removeFirst();
-
-    deleted_loop:
-    for (final key in canceled.deleted.keys) {
-      final deletedFrame = canceled.deleted[key];
-      for (final t in transactions) {
-        if (t.deleted.containsKey(key)) {
-          t.deleted[key] = deletedFrame!;
-          continue deleted_loop;
-        }
-        if (t.added.contains(key)) {
-          t.deleted[key] = deletedFrame!;
-          continue deleted_loop;
-        }
-      }
-
-      _store.insert(key, deletedFrame);
-      _notifier.notify(deletedFrame!);
+    if (canceled.isClear) {
+      _deletedEntries += canceled.deletedEntries;
+      updateAutoIncrement(canceled.autoIncrement);
+    } else {
+      _deletedEntries -= canceled.deletedEntries;
     }
 
-    added_loop:
+    for (final MapEntry(:key, value: frame) in canceled.deleted.entries) {
+      final value = frame.value;
+      final hiveLists = canceled.hiveLists[value];
+
+      final next = _findPendingTransaction(key);
+      if (next != null) {
+        next.deleted[key] = frame;
+        if (value is HiveObjectMixin && hiveLists != null) {
+          next.hiveLists[value] = hiveLists;
+        }
+        if (canceled.isClear) {
+          next.deletedEntries++;
+          _deletedEntries++;
+        }
+        continue;
+      }
+
+      final replaced = _store.insert(frame.key, frame)?.value;
+      if (value is HiveObjectMixin && value.box == null) {
+        value.init(key, _box);
+        if (hiveLists != null) value.restoreHiveLists(hiveLists);
+      }
+      if (replaced is HiveObjectMixin && !identical(replaced, value)) {
+        if (value is HiveObjectMixin) replaced.moveHiveListsTo(value);
+        replaced.dispose();
+      }
+      _notifier.notify(frame);
+    }
+
     for (final key in canceled.added) {
-      final isOverride = canceled.deleted.containsKey(key);
-      for (final t in transactions) {
-        if (t.deleted.containsKey(key)) {
-          if (!isOverride) {
-            t.deleted.remove(key);
-          }
-          continue added_loop;
-        }
-        if (t.added.contains(key)) {
-          continue added_loop;
-        }
+      if (canceled.deleted.containsKey(key)) continue;
+
+      final next = _findPendingTransaction(key);
+      if (next != null) {
+        next.deleted.remove(key);
+        continue;
       }
-      if (!isOverride) {
-        final deletedFrame = _store.delete(key);
-        _notifier.notify(Frame.deleted(key), deletedValue: deletedFrame?.value);
-      }
+
+      final deletedValue = _store.delete(key)?.value;
+      if (deletedValue is HiveObjectMixin) deletedValue.dispose();
+      _notifier.notify(Frame.deleted(key), deletedValue: deletedValue);
     }
   }
 
@@ -264,6 +388,8 @@ class Keystore<E> {
     }
 
     _deletedEntries = 0;
+    _compactedEntries = 0;
+    _lastDeleted = null;
     _autoIncrement = -1;
     return frameList.length;
   }

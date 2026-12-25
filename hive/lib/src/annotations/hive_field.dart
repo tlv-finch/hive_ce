@@ -18,6 +18,15 @@ class HiveField {
   ///
   /// This value takes precedence over constructor parameter default values.
   ///
+  /// It is also used if `null` was stored, even if the field is nullable. Do not
+  /// set a default value, here or in the constructor, for a field where `null`
+  /// has a meaning of its own.
+  ///
+  /// An enum value that the running code does not know, for example because a
+  /// newer version of the app stored it, is read as the default value. Without
+  /// one it is read as the first value of the enum. Storing it again replaces
+  /// the original value, so it is best to have a value like `unknown`.
+  ///
   /// In enum hive types set `true` to use this enum value as default value
   /// instead of null in null-safety.
   ///

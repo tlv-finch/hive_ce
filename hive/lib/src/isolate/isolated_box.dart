@@ -65,10 +65,17 @@ abstract class IsolatedBoxBase<E> {
   /// Clear the box
   Future<int> clear();
 
-  /// Close the box
+  /// Close the box in this isolate
+  ///
+  /// This closes all instances of the box in this isolate. Other isolates that
+  /// have opened the box can continue to use it. The file is closed with the
+  /// last of them.
   Future<void> close();
 
   /// Delete the box from the disk
+  ///
+  /// This also closes the box in all other isolates. They have to open it again
+  /// to use it, which creates a new box.
   Future<void> deleteFromDisk();
 
   /// Flush the box

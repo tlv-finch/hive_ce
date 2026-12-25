@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import 'package:hive_ce/hive_ce.dart';
+import 'package:hive_ce/src/box/box_base_impl.dart';
 import 'package:hive_ce/src/hive_impl.dart';
 import 'package:hive_ce/src/object/hive_collection_mixin.dart';
 import 'package:hive_ce/src/object/hive_object.dart';
@@ -14,15 +15,21 @@ class HiveListImpl<E extends HiveObjectMixin>
   /// Not part of public API
   final String boxName;
 
-  final List<dynamic>? _keys;
+  List<dynamic>? _keys;
 
-  HiveInterface _hive = Hive;
+  /// Objects that were added later can't be meant by [_keys]
+  int _readAt = addedHiveObjects;
+
+  HiveInterface _hive;
 
   List<E>? _delegate;
 
   Box? _box;
 
   var _invalidated = false;
+
+  /// The objects that were replaced since the list was last used
+  final _replacements = HashMap<HiveObjectMixin, E>.identity();
 
   var _disposed = false;
 
@@ -31,6 +38,9 @@ class HiveListImpl<E extends HiveObjectMixin>
       : boxName = box.name,
         _keys = null,
         _delegate = [],
+        // The list has to use the same instance as the box
+        // ignore: invalid_use_of_visible_for_testing_member
+        _hive = box is BoxBaseImpl ? (box as BoxBaseImpl).hive : Hive,
         _box = box {
     if (objects != null) {
       addAll(objects);
@@ -38,7 +48,46 @@ class HiveListImpl<E extends HiveObjectMixin>
   }
 
   /// Not part of public API
-  HiveListImpl.lazy(this.boxName, List<dynamic>? keys) : _keys = keys;
+  HiveListImpl.lazy(this.boxName, List<dynamic>? keys)
+      : _keys = keys,
+        _hive = Hive;
+
+  E _resolve(E obj) {
+    var current = obj;
+    while (true) {
+      final other = _replacements[current];
+      if (other == null) return current;
+      current = other;
+    }
+  }
+
+  /// The objects of [_delegate] that are still in the box
+  List<E> _retained() {
+    final retained =
+        _delegate!.map(_resolve).where((e) => e.isInHiveList(this)).toList();
+    _replacements.clear();
+    _invalidated = false;
+    return retained;
+  }
+
+  /// Uses the new box if [_box] was closed and opened again
+  void _followReopenedBox() {
+    final oldBox = _box;
+    if (oldBox is! BoxBaseImpl || oldBox!.isOpen) return;
+    final newBox = (_hive as HiveImpl).getBoxWithoutCheckInternal(boxName);
+    if (newBox is! Box) return;
+
+    if (_delegate != null) {
+      final retained = _retained();
+      _keys = [for (final obj in retained) obj.key];
+      for (final obj in retained) {
+        obj.unlinkHiveList(this);
+      }
+      _readAt = addedHiveObjects;
+      _delegate = null;
+    }
+    _box = newBox;
+  }
 
   @override
   Iterable<dynamic> get keys {
@@ -51,6 +100,7 @@ class HiveListImpl<E extends HiveObjectMixin>
 
   @override
   Box get box {
+    _followReopenedBox();
     if (_box == null) {
       final box = (_hive as HiveImpl).getBoxWithoutCheckInternal(boxName);
       if (box == null) {
@@ -73,20 +123,16 @@ class HiveListImpl<E extends HiveObjectMixin>
       throw HiveError('HiveList has already been disposed.');
     }
 
+    _followReopenedBox();
     if (_invalidated) {
-      final retained = <E>[];
-      for (final obj in _delegate!) {
-        if (obj.isInHiveList(this)) {
-          retained.add(obj);
-        }
-      }
-      _delegate = retained;
-      _invalidated = false;
+      _delegate = _retained();
     } else if (_delegate == null) {
       final list = <E>[];
       for (final key in _keys!) {
         if (box.containsKey(key)) {
           final obj = box.get(key) as E;
+          // The key was deleted and used again
+          if (obj.addedAt > _readAt) continue;
           obj.linkHiveList(this);
           list.add(obj);
         }
@@ -100,7 +146,7 @@ class HiveListImpl<E extends HiveObjectMixin>
   @override
   void dispose() {
     if (_delegate != null) {
-      for (final element in _delegate!) {
+      for (final element in _retained()) {
         element.unlinkHiveList(this);
       }
       _delegate = null;
@@ -114,6 +160,27 @@ class HiveListImpl<E extends HiveObjectMixin>
     if (_delegate != null) {
       _invalidated = true;
     }
+  }
+
+  /// Not part of public API
+  bool replaceObject(HiveObjectMixin old, HiveObjectMixin other) {
+    if (other is! E || _disposed || _delegate == null) return false;
+    _replacements
+      ..remove(other)
+      ..[old] = other;
+    _invalidated = true;
+    return true;
+  }
+
+  /// Not part of public API
+  bool restoreObject(HiveObjectMixin obj, int count) {
+    final list = _delegate;
+    if (obj is! E || _disposed || list == null) return false;
+    // It is still there if the list has not been used since it was removed
+    if (!list.any((e) => identical(_resolve(e), obj))) {
+      list.addAll(List.filled(count, obj));
+    }
+    return true;
   }
 
   void _checkElementIsValid(E obj) {
@@ -135,9 +202,9 @@ class HiveListImpl<E extends HiveObjectMixin>
   @override
   void operator []=(int index, E value) {
     _checkElementIsValid(value);
-    value.linkHiveList(this);
-
     final oldValue = delegate[index];
+
+    value.linkHiveList(this);
     delegate[index] = value;
 
     oldValue.unlinkHiveList(this);
@@ -146,25 +213,31 @@ class HiveListImpl<E extends HiveObjectMixin>
   @override
   void add(E element) {
     _checkElementIsValid(element);
+    // Has to forget deleted objects before one of them is linked again
+    final list = delegate;
     element.linkHiveList(this);
-    delegate.add(element);
+    list.add(element);
   }
 
   @override
   void addAll(Iterable<E> iterable) {
-    for (final element in iterable) {
-      _checkElementIsValid(element);
+    final elements = iterable.toList();
+    elements.forEach(_checkElementIsValid);
+    final list = delegate;
+    for (final element in elements) {
       element.linkHiveList(this);
     }
-    delegate.addAll(iterable);
+    list.addAll(elements);
   }
 
   @override
   HiveList<T> castHiveList<T extends HiveObjectMixin>() {
     if (_delegate != null) {
-      return HiveListImpl(box, objects: _delegate!.cast());
+      return HiveListImpl(box, objects: delegate.cast());
     } else {
-      return HiveListImpl.lazy(boxName, _keys);
+      return HiveListImpl.lazy(boxName, _keys)
+        .._hive = _hive
+        .._readAt = _readAt;
     }
   }
 

@@ -11,6 +11,9 @@ class BackendManager implements BackendManagerInterface {
   ]) =>
       BackendManager();
 
+  /// Whether boxes with the same name are the same at both paths
+  static bool isSamePath(String? a, String? b) => throw UnimplementedError();
+
   @override
   Future<StorageBackend> open(
     String name,

@@ -24,3 +24,26 @@ void typedMapOrIterableCheck<E>() {
     );
   }
 }
+
+/// Returns [value] as an [E] if it is a collection that was read with another
+/// type, otherwise returns it unchanged
+///
+/// The binary format can't express the type of a `Set<bool>`. An empty list that
+/// was created with `const []` is stored as a `List<int>`, whatever its type.
+Object? restoreCollectionType<E>(Object? value) {
+  if (value is E) return value;
+  if (value is List && value.isEmpty) {
+    for (final list in [<int>[], <double>[], <bool>[], <String>[]]) {
+      if (list is E) return list;
+    }
+  } else if (value is Set) {
+    if (value.isEmpty) {
+      for (final set in [<int>{}, <double>{}, <bool>{}, <String>{}]) {
+        if (set is E) return set;
+      }
+    } else if (<bool>{} is E && value.every((e) => e is bool)) {
+      return <bool>{...value.cast<bool>()};
+    }
+  }
+  return value;
+}

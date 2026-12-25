@@ -292,33 +292,6 @@ void main() {
       });
     });
 
-    group('.clear()', () {
-      test('clears keystore and backend', () async {
-        final backend = MockStorageBackend();
-        final keystore = MockKeystore();
-
-        returnFutureVoid(when(backend.clear));
-        when(keystore.clear).thenReturn(2);
-
-        final box = _openBoxBaseMock(backend: backend, keystore: keystore);
-
-        expect(await box.clear(), 2);
-        verifyInOrder([
-          backend.clear,
-          keystore.clear,
-        ]);
-      });
-
-      test('throws if box is closed', () async {
-        final backend = MockStorageBackend();
-        returnFutureVoid(when(backend.close));
-
-        final box = _openBoxBaseMock(backend: backend);
-        await box.close();
-        expect(box.clear, throwsHiveError(['closed']));
-      });
-    });
-
     group('.compact()', () {
       test('does nothing if backend does not support compaction', () async {
         final backend = MockStorageBackend();
@@ -345,23 +318,21 @@ void main() {
         final backend = MockStorageBackend();
         final keystore = MockKeystore();
 
-        when(() => keystore.frames)
-            .thenReturn([Frame('key', 1, length: 22, offset: 33)]);
+        final frames = [Frame('key', 1, length: 22, offset: 33)];
+        when(keystore.framesForCompaction).thenReturn(frames);
         when(() => backend.supportsCompaction).thenReturn(true);
         // In case it is 0, we will bail out before compaction
         when(() => keystore.deletedEntries).thenReturn(1);
-        returnFutureVoid(
-          when(
-            () => backend.compact([Frame('key', 1, length: 22, offset: 33)]),
-          ),
-        );
+        List<Frame>? compacted;
+        when(() => backend.compact(any())).thenAnswer((i) async {
+          final frames = i.positionalArguments.first as Iterable<Frame>;
+          compacted = frames.toList();
+        });
 
         final box = _openBoxBaseMock(backend: backend, keystore: keystore);
 
         await box.compact();
-        verify(
-          () => backend.compact([Frame('key', 1, length: 22, offset: 33)]),
-        );
+        expect(compacted, frames);
         verify(keystore.resetDeletedEntries);
       });
 
@@ -390,8 +361,8 @@ void main() {
 
       await box.close();
       verifyInOrder([
+        () => hive.unregisterBox('myBox', box),
         keystore.close,
-        () => hive.unregisterBox('myBox'),
         backend.close,
       ]);
       expect(box.isOpen, false);
@@ -428,8 +399,8 @@ void main() {
 
         await box.deleteFromDisk();
         verifyInOrder([
+          () => hive.unregisterBox('myBox', box),
           keystore.close,
-          () => hive.unregisterBox('myBox'),
           backend.deleteFromDisk,
         ]);
         expect(box.isOpen, false);

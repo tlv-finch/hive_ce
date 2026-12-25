@@ -104,10 +104,14 @@ void main() {
 
         final backend = MockStorageBackend();
         final keystore = MockKeystore();
-        when(() => keystore.frames).thenReturn(keystoreFrames);
+        when(keystore.framesForCompaction).thenReturn(keystoreFrames);
         when(() => keystore.beginTransaction(any())).thenReturn(true);
         returnFutureVoid(when(() => backend.writeFrames(frames)));
-        returnFutureVoid(when(() => backend.compact(keystoreFrames)));
+        List<Frame>? compacted;
+        when(() => backend.compact(any())).thenAnswer((i) async {
+          final frames = i.positionalArguments.first as Iterable<Frame>;
+          compacted = frames.toList();
+        });
         when(() => backend.supportsCompaction).thenReturn(true);
         when(() => keystore.length).thenReturn(-1);
         when(() => keystore.deletedEntries).thenReturn(-1);
@@ -123,8 +127,9 @@ void main() {
           () => keystore.beginTransaction(frames),
           () => backend.writeFrames(frames),
           keystore.commitTransaction,
-          () => backend.compact([Frame('keystoreFrames', 123)]),
+          () => backend.compact(any()),
         ]);
+        expect(compacted, keystoreFrames);
       });
 
       test('does nothing if no frames are provided', () async {
@@ -188,8 +193,8 @@ void main() {
         when(() => keystore.containsKey(any())).thenReturn(true);
         when(() => keystore.length).thenReturn(-1);
         when(() => keystore.deletedEntries).thenReturn(-1);
-        when(() => keystore.frames).thenReturn(frames);
-        returnFutureVoid(when(() => backend.compact(frames)));
+        when(keystore.framesForCompaction).thenReturn(frames);
+        returnFutureVoid(when(() => backend.compact(any())));
 
         final box = _getBox(
           backend: backend,

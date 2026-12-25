@@ -1,11 +1,15 @@
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/backend/storage_backend.dart';
+import 'package:hive_ce/src/binary/frame.dart';
 import 'package:hive_ce/src/box/change_notifier.dart';
 import 'package:hive_ce/src/box/keystore.dart';
 import 'package:hive_ce/src/connect/hive_connect.dart';
 import 'package:hive_ce/src/connect/hive_connect_api.dart';
 import 'package:hive_ce/src/connect/inspectable_box.dart';
 import 'package:hive_ce/src/hive_impl.dart';
+import 'package:hive_ce/src/object/hive_object.dart';
+import 'package:hive_ce/src/util/logger.dart';
+import 'package:hive_ce/src/util/type_utils.dart';
 import 'package:meta/meta.dart';
 
 /// Not part of public API
@@ -37,6 +41,13 @@ abstract class BoxBaseImpl<E> implements BoxBase<E>, InspectableBox {
   final bool isolated;
 
   var _open = true;
+
+  Future<void>? _closing;
+
+  Future<void>? _deleting;
+
+  /// The compaction that has not started yet
+  Future<void>? _scheduledCompaction;
 
   /// Not part of public API
   BoxBaseImpl(
@@ -77,6 +88,24 @@ abstract class BoxBaseImpl<E> implements BoxBase<E>, InspectableBox {
   @override
   bool get isNotEmpty => length > 0;
 
+  /// Checks that all objects in [frames] can be stored, so that a write is
+  /// refused before a part of it happened
+  @protected
+  void checkHiveObjects(List<Frame> frames) {
+    Map<HiveObjectMixin, dynamic>? keys;
+    for (final frame in frames) {
+      final value = frame.value;
+      if (value is! HiveObjectMixin) continue;
+      value.checkInit(frame.key, this);
+      keys ??= Map.identity();
+      if (keys.containsKey(value)) {
+        throw HiveError('The same instance of a HiveObject cannot be stored '
+            'with two different keys ("${keys[value]}" and "${frame.key}").');
+      }
+      keys[value] = frame.key;
+    }
+  }
+
   /// Not part of public API
   @protected
   void checkOpen() {
@@ -94,17 +123,22 @@ abstract class BoxBaseImpl<E> implements BoxBase<E>, InspectableBox {
   @override
   dynamic keyAt(int index) {
     checkOpen();
-    return keystore.getAt(index)!.key;
+    return keystore.keyAt(index);
   }
 
   /// Not part of public API
-  Future<void> initialize() {
-    return backend.initialize(
+  Future<void> initialize() async {
+    await backend.initialize(
       hive,
       keystore,
       lazy,
       isolated: isolated,
     );
+    if (lazy || isolated) return;
+    for (final frame in keystore.frames) {
+      final value = frame.value;
+      if (value is! E) frame.value = restoreCollectionType<E>(value);
+    }
   }
 
   @override
@@ -121,37 +155,66 @@ abstract class BoxBaseImpl<E> implements BoxBase<E>, InspectableBox {
 
   @override
   Future<int> add(E value) async {
-    final key = keystore.autoIncrement();
-    await put(key, value);
-    return key;
+    if (backend is SharedStorageBackend) return (await addAll([value])).single;
+    final entries = _withNewKeys([value]);
+    await putAll(entries);
+    return entries.keys.single;
   }
 
   @override
   Future<Iterable<int>> addAll(Iterable<E> values) async {
+    final backend = this.backend;
+    if (backend is! SharedStorageBackend) {
+      final entries = _withNewKeys(values);
+      await putAll(entries);
+      return entries.keys;
+    }
+
+    values = values.toList();
+    while (true) {
+      final entries = _withNewKeys(values);
+      try {
+        await putEntries(entries, onlyNew: true);
+        return entries.keys;
+      } on KeyTakenException {
+        await (backend as SharedStorageBackend).skipStoredKeys();
+      }
+    }
+  }
+
+  Map<int, E> _withNewKeys(Iterable<E> values) {
     final entries = <int, E>{};
     for (final value in values) {
       entries[keystore.autoIncrement()] = value;
+      if (value is HiveObjectMixin && value.box == null) value.markAdded();
     }
-    await putAll(entries);
-    return entries.keys;
+    return entries;
   }
+
+  /// Implementation of [putAll]. If [onlyNew], throws a [KeyTakenException] if
+  /// one of the keys is stored already.
+  @protected
+  Future<void> putEntries(
+    Map<dynamic, dynamic> kvPairs, {
+    bool onlyNew = false,
+  });
+
+  /// Not part of public API
+  @protected
+  Future<void> writeFrames(List<Frame> frames, {bool onlyNew = false}) =>
+      onlyNew
+          ? (backend as SharedStorageBackend)
+              .writeNewFrames(frames, verbatim: isolated)
+          : backend.writeFrames(frames, verbatim: isolated);
 
   @override
   Future<void> putAt(int index, E value) {
-    return putAll({keystore.getAt(index)!.key: value});
+    return putAll({keystore.keyAt(index): value});
   }
 
   @override
   Future<void> deleteAt(int index) {
-    return delete(keystore.getAt(index)!.key);
-  }
-
-  @override
-  Future<int> clear() async {
-    checkOpen();
-
-    await backend.clear();
-    return keystore.clear();
+    return delete(keystore.keyAt(index));
   }
 
   @override
@@ -161,40 +224,84 @@ abstract class BoxBaseImpl<E> implements BoxBase<E>, InspectableBox {
     if (!backend.supportsCompaction) return;
     if (keystore.deletedEntries == 0) return;
 
-    await backend.compact(keystore.frames);
+    await (_scheduledCompaction ??= _compact());
+  }
+
+  Future<void> _compact() async {
+    try {
+      await backend.compact(_framesForCompaction());
+    } catch (_) {
+      _scheduledCompaction = null;
+      rethrow;
+    }
     keystore.resetDeletedEntries();
+  }
+
+  Iterable<Frame> _framesForCompaction() sync* {
+    _scheduledCompaction = null;
+    yield* keystore.framesForCompaction();
   }
 
   /// Not part of public API
   @protected
-  Future<void> performCompactionIfNeeded() {
-    if (_compactionStrategy(keystore.length, keystore.deletedEntries)) {
-      return compact();
-    }
+  Future<void> performCompactionIfNeeded() async {
+    if (!_open) return;
+    if (!_compactionStrategy(keystore.length, keystore.deletedEntries)) return;
 
-    return Future.value();
+    try {
+      await compact();
+    } catch (e) {
+      // The write that triggered the compaction was successful
+      Logger.w('Could not compact box "$name": $e');
+    }
   }
 
   @override
-  Future<void> close() async {
-    if (!_open) return;
+  Future<void> close() => _closing ??= _close(backend.close);
 
+  Future<void> _close(Future<void> Function() closeBackend) {
     _open = false;
-    await keystore.close();
-    hive.unregisterBox(name);
+    hive.unregisterBox(name, this);
     HiveConnect.unregisterBox(this);
 
-    await backend.close();
+    final closing = Future.sync(() async {
+      await keystore.close();
+      await closeBackend();
+    });
+    hive.trackClosing(name, closing);
+    return closing;
   }
 
   @override
-  Future<void> deleteFromDisk() async {
-    if (_open) {
-      _open = false;
-      await keystore.close();
-      hive.unregisterBox(name);
-    }
+  Future<void> deleteFromDisk() => _deleting ??= _deleteFromDisk();
 
+  Future<void> _deleteFromDisk() async {
+    try {
+      if (_open) {
+        await (_closing = _close(backend.deleteFromDisk));
+      } else {
+        if (hive.isOpening(name)) {
+          throw HiveError('The box "$name" is being opened again.');
+        }
+        final deleting = _deleteClosed();
+        hive.trackClosing(name, deleting);
+        await deleting;
+      }
+    } catch (_) {
+      _deleting = null;
+      rethrow;
+    }
+  }
+
+  Future<void> _deleteClosed() async {
+    try {
+      await _closing;
+    } catch (_) {
+      // Reported by close()
+    }
+    if (hive.getBoxWithoutCheckInternal(name) != null) {
+      throw HiveError('The box "$name" has been opened again.');
+    }
     await backend.deleteFromDisk();
   }
 

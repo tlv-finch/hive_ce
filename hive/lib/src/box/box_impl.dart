@@ -20,6 +20,11 @@ class BoxImpl<E> extends BoxBaseImpl<E> implements Box<E> {
   @override
   final lazy = false;
 
+  /// The deletes that have not been written yet
+  final _pendingDeletes = <dynamic, Future<void>>{};
+
+  Future<void>? _pendingClear;
+
   @override
   Iterable<E> get values {
     checkOpen();
@@ -43,7 +48,7 @@ class BoxImpl<E> extends BoxBaseImpl<E> implements Box<E> {
       return frame.value as E?;
     } else {
       if (defaultValue != null && defaultValue is HiveObjectMixin) {
-        defaultValue.init(key, this);
+        defaultValue.initDefault(key, this);
       }
       return defaultValue;
     }
@@ -57,41 +62,87 @@ class BoxImpl<E> extends BoxBaseImpl<E> implements Box<E> {
   }
 
   @override
-  Future<void> putAll(Map<dynamic, E> kvPairs) {
+  Future<void> putAll(Map<dynamic, E> kvPairs) => putEntries(kvPairs);
+
+  @override
+  Future<void> putEntries(
+    Map<dynamic, dynamic> kvPairs, {
+    bool onlyNew = false,
+  }) async {
+    checkOpen();
+
     final frames = <Frame>[];
     for (final key in kvPairs.keys) {
       frames.add(Frame(key, kvPairs[key]));
     }
 
-    return _writeFrames(frames);
+    checkHiveObjects(frames);
+
+    if (!keystore.beginTransaction(frames)) return;
+    await _finishTransaction(() => writeFrames(frames, onlyNew: onlyNew));
+    await performCompactionIfNeeded();
   }
 
   @override
-  Future<void> deleteAll(Iterable<dynamic> keys) {
+  Future<void> deleteAll(Iterable<dynamic> keys) async {
+    checkOpen();
+
     final frames = <Frame>[];
+    final pending = <Future<void>>{};
     for (final key in keys) {
       if (keystore.containsKey(key)) {
         frames.add(Frame.deleted(key));
+      } else {
+        // The key is only gone once an earlier delete has been written
+        final earlier = _pendingDeletes[key] ?? _pendingClear;
+        if (earlier != null) pending.add(earlier);
       }
     }
 
-    return _writeFrames(frames);
+    if (keystore.beginTransaction(frames)) {
+      final deleted = _finishTransaction(() => writeFrames(frames));
+      pending.add(deleted);
+      for (final frame in frames) {
+        _pendingDeletes[frame.key] = deleted;
+      }
+      deleted.whenComplete(() {
+        for (final frame in frames) {
+          if (identical(_pendingDeletes[frame.key], deleted)) {
+            _pendingDeletes.remove(frame.key);
+          }
+        }
+      }).ignore();
+    }
+    if (pending.isEmpty) return;
+
+    await Future.wait(pending);
+    if (frames.isNotEmpty) await performCompactionIfNeeded();
   }
 
-  Future<void> _writeFrames(List<Frame> frames) async {
+  @override
+  Future<int> clear() async {
     checkOpen();
 
-    if (!keystore.beginTransaction(frames)) return;
-
+    final count = keystore.beginClear();
+    final cleared = _pendingClear = _finishTransaction(backend.clear);
     try {
-      await backend.writeFrames(frames, verbatim: isolated);
-      keystore.commitTransaction();
-    } catch (e) {
+      await cleared;
+    } finally {
+      if (identical(_pendingClear, cleared)) _pendingClear = null;
+    }
+    return count;
+  }
+
+  /// Runs the backend part of the transaction that was begun last. The backend
+  /// has to finish transactions in the order in which they were begun.
+  Future<void> _finishTransaction(Future<void> Function() write) async {
+    try {
+      await write();
+    } catch (_) {
       keystore.cancelTransaction();
       rethrow;
     }
-
-    await performCompactionIfNeeded();
+    keystore.commitTransaction();
   }
 
   @override

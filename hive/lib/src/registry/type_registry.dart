@@ -20,6 +20,14 @@ abstract class TypeRegistry {
   /// Returns true if a [TypeAdapter] is registered
   bool isAdapterRegistered(int typeId);
 
-  /// Ignore type
+  /// Read values with this [typeId] as null instead of failing because there is
+  /// no adapter for them
+  ///
+  /// This only works for values that are stored directly in a box. The size of an
+  /// object is not stored, so if one is ignored inside of a list, a map or
+  /// another object, everything after it is misread. Keep the adapter
+  /// registered for a type that was stored that way.
+  ///
+  /// If [T] is given, writing a [T] that has no adapter stores null.
   void ignoreTypeId<T>(int typeId);
 }

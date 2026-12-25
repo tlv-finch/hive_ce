@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:hive_ce/hive_ce.dart';
 import 'package:hive_ce/src/connect/inspectable_box.dart';
@@ -9,25 +11,51 @@ import 'package:meta/meta.dart';
 /// Class to handle method calls to the isolated box
 @immutable
 class IsolatedBoxHandler extends IsolateStreamHandler {
+  // Views of larger buffers are copied if that saves more than this
+  static const _maxSlackBytes = 4096;
+
   /// The wrapped box
   final BoxBase box;
 
-  /// Map of identity hash codes to subscriptions
-  final _subscriptions = <int, StreamSubscription>{};
+  /// The crc of the key the box was opened with
+  final int? keyCrc;
+
+  /// Whether the values may not have been written with the key of [keyCrc]
+  final bool unkeyed;
+
+  /// The open handles to this box and the clients they belong to
+  final handles = <Capability, Capability>{};
+
+  final IsolateEventChannel _channel;
+
+  /// Map of handles to subscriptions
+  final _subscriptions = <Capability, (StreamSubscription, IsolateEventSink)>{};
 
   /// Constructor
-  IsolatedBoxHandler(this.box, IsolateConnection connection) {
-    IsolateEventChannel('box_${box.name}', connection).setStreamHandler(this);
+  IsolatedBoxHandler(
+    this.box,
+    IsolateConnection connection, {
+    this.keyCrc,
+    this.unkeyed = false,
+  }) : _channel = IsolateEventChannel('box_${box.name}', connection) {
+    _channel.setStreamHandler(this);
   }
 
   @override
   void onListen(dynamic arguments, IsolateEventSink events) {
-    final id = arguments as int;
-    if (_subscriptions.containsKey(id)) return;
+    final handle = arguments as Capability;
+    if (_subscriptions.containsKey(handle)) return;
+    if (!handles.containsKey(handle)) return events.endOfStream();
 
     final subscription = box
         .watch()
-        .map((e) => {'key': e.key, 'value': e.value, 'deleted': e.deleted})
+        .map(
+          (e) => {
+            'key': e.key,
+            'value': _detach(e.value),
+            'deleted': e.deleted,
+          },
+        )
         .listen(events.success);
     subscription.onError(
       (e) => events.error(
@@ -36,21 +64,41 @@ class IsolatedBoxHandler extends IsolateStreamHandler {
         details: e,
       ),
     );
-    subscription.onDone(events.endOfStream);
-    _subscriptions[id] = subscription;
+    subscription.onDone(() => _endStream(handle));
+    _subscriptions[handle] = (subscription, events);
   }
 
   @override
-  void onCancel(dynamic arguments) {
-    final id = arguments as int;
-    _subscriptions.remove(id);
+  void onCancel(dynamic arguments) =>
+      _subscriptions.remove(arguments)?.$1.cancel();
+
+  void _endStream(Capability handle) {
+    final (subscription, events) =
+        _subscriptions.remove(handle) ?? (null, null);
+    subscription?.cancel();
+    events?.endOfStream();
   }
 
-  void _close() {
-    for (final subscription in _subscriptions.values) {
-      subscription.cancel();
+  /// Release a [handle] to this box
+  void release(Capability handle) {
+    handles.remove(handle);
+    _endStream(handle);
+  }
+
+  /// Release all handles and stop handling events
+  void dispose() {
+    handles.keys.toList().forEach(release);
+    _channel.setStreamHandler(null);
+  }
+
+  /// Values loaded at open are views of the whole file, and sending a view
+  /// sends the entire buffer behind it
+  static dynamic _detach(dynamic value) {
+    if (value is Uint8List &&
+        value.buffer.lengthInBytes - value.length > _maxSlackBytes) {
+      return Uint8List.fromList(value);
     }
-    _subscriptions.clear();
+    return value;
   }
 
   /// The method call handler for the box
@@ -91,12 +139,6 @@ class IsolatedBoxHandler extends IsolateStreamHandler {
         await box.compact();
       case 'clear':
         return box.clear();
-      case 'close':
-        await box.close();
-        _close();
-      case 'deleteFromDisk':
-        await box.deleteFromDisk();
-        _close();
       case 'flush':
         await box.flush();
       case 'values':
@@ -117,16 +159,18 @@ class IsolatedBoxHandler extends IsolateStreamHandler {
             defaultValue: IsolatedBoxBaseImpl.defaultValuePlaceholder,
           );
         } else {
-          return (box as Box).get(
-            call.arguments['key'],
-            defaultValue: IsolatedBoxBaseImpl.defaultValuePlaceholder,
+          return _detach(
+            (box as Box).get(
+              call.arguments['key'],
+              defaultValue: IsolatedBoxBaseImpl.defaultValuePlaceholder,
+            ),
           );
         }
       case 'getAt':
         if (box.lazy) {
           return (box as LazyBox).getAt(call.arguments['index']);
         } else {
-          return (box as Box).getAt(call.arguments['index']);
+          return _detach((box as Box).getAt(call.arguments['index']));
         }
       case 'toMap':
         return (box as Box).toMap();

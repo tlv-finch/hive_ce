@@ -12,6 +12,7 @@ import 'package:hive_ce/src/binary/frame.dart';
 import 'package:hive_ce/src/io/frame_io_helper.dart';
 import 'package:hive_ce/src/registry/type_registry_impl.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 
 import '../../common.dart';
@@ -132,6 +133,7 @@ void main() {
             any(),
             any(),
             any(),
+            onDamage: any(named: 'onDamage'),
           ),
         ).thenAnswer((i) => Future.value(recoveryOffset));
         when(
@@ -140,6 +142,7 @@ void main() {
             any(),
             any(),
             any(),
+            onDamage: any(named: 'onDamage'),
           ),
         ).thenAnswer((i) => Future.value(recoveryOffset));
         return helper;
@@ -314,6 +317,8 @@ void main() {
       test('resets writeOffset on error', () async {
         final writeRaf = MockRandomAccessFile();
         when(() => writeRaf.writeFrom(any())).thenThrow('error');
+        when(() => writeRaf.truncate(123)).thenAnswer((_) async => writeRaf);
+        when(() => writeRaf.setPosition(123)).thenAnswer((_) async => writeRaf);
         final backend = _getBackend(writeRaf: writeRaf)
           // The registry needs to be initialized before writing values, and
           // because we do not call StorageBackendVM.initialize(), we set it
@@ -325,7 +330,10 @@ void main() {
           () => backend.writeFrames([Frame('key1', 'value')]),
           throwsA(anything),
         );
-        verify(() => writeRaf.setPosition(123));
+        verifyInOrder([
+          () => writeRaf.truncate(123),
+          () => writeRaf.setPosition(123),
+        ]);
         expect(backend.writeOffset, 123);
       });
     });
@@ -434,8 +442,9 @@ void main() {
         readRaf.close,
         writeRaf.close,
         lockRaf.close,
-        lockFile.delete,
       ]);
+      // Another process may be about to lock it
+      verifyNever(lockFile.delete);
     });
 
     test('.deleteFromDisk()', () async {
@@ -450,6 +459,7 @@ void main() {
       returnFutureVoid(when(lockRaf.close));
       when(lockFile.delete).thenAnswer((i) => Future.value(lockFile));
       when(file.delete).thenAnswer((i) => Future.value(file));
+      when(() => file.path).thenReturn(path.join('missing', 'box.hive'));
 
       final backend = _getBackend(
         file: file,
@@ -463,9 +473,9 @@ void main() {
       verifyInOrder([
         readRaf.close,
         writeRaf.close,
+        file.delete,
         lockRaf.close,
         lockFile.delete,
-        file.delete,
       ]);
     });
   });

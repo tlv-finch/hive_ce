@@ -1,0 +1,4 @@
+timeout: 5m
+tags:
+  # Each shows a bug of hive_ce 2.19.3.
+  finding:
